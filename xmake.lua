@@ -72,6 +72,27 @@ end
 if os.scriptdir() == os.projectdir() then
     
     add_requires("re2")
+
+    -- The tests of the insight filter need the filter modules themselves, so the target carries the modules
+    -- which the query system is built from and only the sources which those modules need.
+    for _, file in ipairs(os.files("Test/InsightFilter/*.cpp")) do
+
+        local name = path.basename(file)
+
+        target(name)
+            set_kind("binary")
+            add_files(file)
+            add_files("UEBabyPramInsightFilter/*.ixx")
+            add_files("UEBabyPramInsightFilter/UEBabyPramInsightFilterEventFilter.cpp")
+            add_files("UEBabyPramInsightFilter/UEBabyPramInsightFilterEventQuery.cpp")
+            add_files("UEBabyPramInsightFilter/UEBabyPramInsightFilterMemoryQuery.cpp")
+            add_deps("Potato")
+            add_deps("UEBabyPramInsightParser")
+            add_packages("re2")
+            add_syslinks("advapi32", "dbghelp", "ole32", "oleaut32", "version", "crypt32", "wbemuuid", "shlwapi", "userenv")
+        target_end()
+
+    end
     
     target("UEBabyPramLogFilter")
         set_kind("binary")

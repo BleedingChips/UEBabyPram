@@ -19,9 +19,10 @@ export namespace UEBabyPram::InsightFilter
 	// core.
 	//
 	// The query only selects a time window and the threads: the call chain is ignored and it only accepts
-	// the '%' element, the time condition (Time or ITime) marks the window, and the Thread condition
-	// selects the threads whose name is matched. A query which carries no time condition uses the whole
-	// range of the ContextSwitch events, and a query which carries no thread condition counts every thread.
+	// the '%' element, the Time condition marks the window (both brackets only describe the window here), and
+	// the Thread condition selects the threads whose name is matched. A query which carries no time condition
+	// uses the whole range of the ContextSwitch events, and a query which carries no thread condition counts
+	// every thread.
 	//
 	// Every ContextSwitch event carries the time range in which the thread was active on a core, so the
 	// active time of a core is the time of the events of that core. An event which crosses the boundary of

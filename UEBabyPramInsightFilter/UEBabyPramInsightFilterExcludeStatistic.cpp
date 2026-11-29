@@ -142,23 +142,45 @@ namespace UEBabyPram::InsightFilter
 
 	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
 	{
-		// The query system has already filtered the chain, the time and the thread, so every match is an occurrence
-		// which the query counts. Two matches of the same event whose time ranges overlap are the same call seen from
-		// two chain elements, so only the longer one is counted, the same as the statistics of -es.
+		// The query system has already filtered the chain element, the time and the thread, so every match is an
+		// occurrence which the query counts. A merged query reports every nested match as well, and the query system
+		// does not skip its subtree: the walk reports the events when they end, so the nested matches of the merged
+		// query are the latest entries and the outer match replaces them here. Two nested matches of a non-merged
+		// query with the same id are the same call reported twice, so only the outer one is counted; the index range
+		// also detects this when the time range of the inner call is empty, the same as the statistics of -es.
 		std::pmr::vector<ThreadCPUEventView::EventView> occurrences(&resource);
 
 		query_mapping.ForEachMatchedEvent(event_scope, [&](EventQueryMapping::EventMatch const& match) {
 			ThreadCPUEventView::EventView event_view = match.event_view;
+
+			if (match.is_merged)
+			{
+				while (!occurrences.empty() && event_view.index_range.IsContainsOrEqual(occurrences.back().index_range))
+				{
+					occurrences.pop_back();
+				}
+
+				if (!occurrences.empty() && occurrences.back().index_range.IsContainsOrEqual(event_view.index_range))
+				{
+					return;
+				}
+
+				occurrences.push_back(event_view);
+				return;
+			}
 
 			for (std::size_t index = 0; index < occurrences.size();)
 			{
 				auto const& exist = occurrences[index];
 				if (
 					exist.event_id == event_view.event_id
-					&& exist.time_range.IsOverlap(event_view.time_range)
+					&& exist.index_range.IsOverlap(event_view.index_range)
 					)
 				{
-					if (exist.time_range.Size() >= event_view.time_range.Size())
+					// A same-id event can only be nested inside the other one in a stack tree. The outer one is the
+					// call, the inner one is the recursive call which is already a part of it, and the index range
+					// also tells this for a call whose time range is empty.
+					if (exist.index_range.IsContainsOrEqual(event_view.index_range))
 					{
 						return;
 					}

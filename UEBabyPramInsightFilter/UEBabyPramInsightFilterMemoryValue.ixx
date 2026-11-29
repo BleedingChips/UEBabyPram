@@ -26,8 +26,9 @@ export namespace UEBabyPram::InsightFilter
 	// report has no index of the query and the rows are ordered by the tracker and then by the tag.
 	//
 	// The query is the query of the memory statistics, and the conditions are read the same way: the Thread condition
-	// selects the memory tracker, the chain names the tag by its parent chain, and the time condition selects the time
-	// point of a snapshot, see UEBabyPramInsightFilterMemoryQuery. The difference is what the report carries: the statistic
+	// selects the memory tracker, the single chain element matches one segment of the tag name (with the P and the C
+	// condition matching the segments above and below it), and the time condition selects the time point of a snapshot,
+	// see UEBabyPramInsightFilterMemoryQuery. The difference is what the report carries: the statistic
 	// parser aggregates the values of a tag into its first, last, largest, smallest and mean value, and this parser prints
 	// the shape of the time line of the tag, which is what a chart of the memory of one tag is built from.
 	//
@@ -157,7 +158,7 @@ export namespace UEBabyPram::InsightFilter
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Tracker;
+			return QueryConditionFlag::Time | QueryConditionFlag::Tracker | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;

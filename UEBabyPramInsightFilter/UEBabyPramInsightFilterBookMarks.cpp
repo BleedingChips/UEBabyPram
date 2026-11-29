@@ -71,16 +71,16 @@ namespace UEBabyPram::InsightFilter
 
 	bool BookMarksParser::IsTimeSelected(DurationSec time) const
 	{
-		// Time and ITime are the same for a bookmark, because a bookmark is a point in the time line: the point is
-		// selected when one of the slices contains it or is equal to it. A query with no slice selects every time.
+		// Both brackets are the same for a bookmark, because a bookmark is a point in the time line: the point is
+		// selected when one of the ranges contains it. A query with no range selects every time.
 		if (query.time_ranges.empty())
 		{
 			return true;
 		}
 
-		for (auto const& range : query.time_ranges)
+		for (auto const& slice : query.time_ranges)
 		{
-			if (time >= range.Begin() && time <= range.End())
+			if (time >= slice.range.Begin() && time <= slice.range.End())
 			{
 				return true;
 			}

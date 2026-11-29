@@ -29,9 +29,9 @@ namespace UEBabyPram::InsightFilter
 
 	bool IsMemoryTimePointMatched(EventQuery const& query, DurationSec time)
 	{
-		// The time point of a snapshot is a single point, so the boundary of a slice is a part of it: the slice covers the
-		// points from its beginning to its end. Time and ITime select the same snapshots, because a point is contained by a
-		// slice exactly when it overlaps it.
+		// The time point of a snapshot is a single point, so the boundary of a range is a part of it: the range covers the
+		// points from its beginning to its end. Both brackets select the same snapshots, because a point is contained by a
+		// range exactly when it overlaps it.
 		if (query.time_ranges.empty())
 		{
 			return true;
@@ -39,13 +39,72 @@ namespace UEBabyPram::InsightFilter
 
 		for (auto const& slice : query.time_ranges)
 		{
-			if (slice.Begin() <= time && time <= slice.End())
+			if (slice.range.Begin() <= time && time <= slice.range.End())
 			{
 				return true;
 			}
 		}
 
 		return false;
+	}
+
+	namespace
+	{
+		// Whether the element matches one segment of a tag name. The element without a regular expression matches every
+		// segment.
+		bool IsMemorySegmentMatched(EventQuery::ChainElement const& element, std::u8string_view segment)
+		{
+			return !element.matcher || IsEventNameMatched(*element.matcher, segment);
+		}
+
+		// Whether the segments which end at the parent of the matched segment carry the P chain, in the order of the
+		// path. The element of the chain which is closest to the matched segment is its parent, and the elements above
+		// it are the ancestors which follow it.
+		bool MatchMemoryParentChain(
+			std::span<std::u8string_view const> segments,
+			std::size_t matched_index,
+			std::vector<EventQuery::ChainElement> const& chain
+		)
+		{
+			if (chain.size() > matched_index)
+			{
+				return false;
+			}
+
+			std::size_t begin = matched_index - chain.size();
+			for (std::size_t index = 0; index < chain.size(); ++index)
+			{
+				if (!IsMemorySegmentMatched(chain[index], segments[begin + index]))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Whether the segments which begin at the child of the matched segment carry the C chain, in the order of the
+		// path.
+		bool MatchMemoryChildChain(
+			std::span<std::u8string_view const> segments,
+			std::size_t matched_index,
+			std::vector<EventQuery::ChainElement> const& chain
+		)
+		{
+			if (matched_index + 1 + chain.size() > segments.size())
+			{
+				return false;
+			}
+
+			std::size_t begin = matched_index + 1;
+			for (std::size_t index = 0; index < chain.size(); ++index)
+			{
+				if (!IsMemorySegmentMatched(chain[index], segments[begin + index]))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
 	}
 
 	bool IsMemoryTagNameMatched(EventQuery const& query, std::u8string_view tag_full_name)
@@ -55,37 +114,45 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		std::u8string_view remaining = tag_full_name;
-
-		for (std::size_t chain_index = 0; chain_index < query.chain.size(); ++chain_index)
+		// The segments of the tag name, the separator is '/', and every segment is matched on its own: the single
+		// element of the chain matches any one of the segments, and the P and the C condition look at the segments
+		// which are next to the matched one.
+		std::vector<std::u8string_view> segments;
+		std::size_t begin = 0;
+		while (true)
 		{
-			std::size_t separator = remaining.find(u8'/');
-			std::u8string_view segment = separator == std::u8string_view::npos
-				? remaining
-				: remaining.substr(0, separator);
-
-			auto const& element = query.chain[chain_index];
-			// The element which matches any segment carries no regular expression, which is the % element and
-			// the %% element ([^.*^]): both of them match any segment here, the kind is only about the timing
-			// which the parser of the call stacks collects.
-			if (element.matcher && !IsEventNameMatched(*element.matcher, segment))
-			{
-				return false;
-			}
-
+			std::size_t separator = tag_full_name.find(u8'/', begin);
 			if (separator == std::u8string_view::npos)
 			{
-				// The name is exhausted with this segment, and the tag is only selected when this was the last element of the
-				// chain: the chain names the tag itself, it does not select the tags below it.
-				return chain_index + 1 == query.chain.size();
+				segments.push_back(tag_full_name.substr(begin));
+				break;
 			}
 
-			remaining = remaining.substr(separator + 1);
+			segments.push_back(tag_full_name.substr(begin, separator - begin));
+			begin = separator + 1;
 		}
 
-		// Every element of the chain matched one segment and the name carries more segments than the chain, so the tag is a
-		// child of the tag which the chain names: a chain selects exactly the tag of its last element, and a tag below it is
-		// selected by a chain which names it, ex: the element which matches any segment, %, walks one level deeper.
+		auto const& element = query.chain.front();
+		for (std::size_t segment_index = 0; segment_index < segments.size(); ++segment_index)
+		{
+			if (!IsMemorySegmentMatched(element, segments[segment_index]))
+			{
+				continue;
+			}
+
+			if (!query.parent_chain.empty() && !MatchMemoryParentChain(segments, segment_index, query.parent_chain))
+			{
+				continue;
+			}
+
+			if (!query.child_chain.empty() && !MatchMemoryChildChain(segments, segment_index, query.child_chain))
+			{
+				continue;
+			}
+
+			return true;
+		}
+
 		return false;
 	}
 }

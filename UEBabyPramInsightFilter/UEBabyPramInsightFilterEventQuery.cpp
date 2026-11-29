@@ -18,11 +18,382 @@ namespace UEBabyPram::InsightFilter
 	namespace
 	{
 		// Whether the element of the chain collects the timing of the events which it matches, which is every statistic
-		// kind. The merged kinds share one statistic between all the events which they match, the other two keep one
+		// kind. The merged kind shares one statistic between all the events which it matches, the other one keeps one
 		// statistic per event name.
 		bool IsStatisticKind(EventQuery::ChainElement::Kind kind)
 		{
 			return IsStatisticChainElementKind(kind);
+		}
+
+		// Whether the element matches the event. The element without a regular expression matches every event, the
+		// other one matches the ids which its regular expression resolved.
+		bool IsEventMatched(EventQueryMapping::ChainNode const& node, EventID id)
+		{
+			if (node.matcher == nullptr)
+			{
+				return true;
+			}
+
+			return std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end();
+		}
+
+		// The stack tree prepared for the capture and the judge walks: the subtree of every event and the events of the
+		// current path. The tree is a preorder array with the depth of every entry, every event is followed by the
+		// events of its subtree and then by an end marker, which carries no event id and the depth of the event which it
+		// ends. ForEachMatchedEvent() does not use this cursor: it searches the events with the lookup of
+		// ThreadCPUEventView directly, because most trees are rejected by the thread and time conditions before the
+		// walk and most chain elements match only a few events.
+		struct EventTreeCursor
+		{
+			explicit EventTreeCursor(ThreadCPUEventView in_scope)
+				: scope(in_scope)
+			{
+				Build();
+			}
+
+			ThreadCPUEventView scope;
+			// The index of the end marker of the subtree of the event at the index, the entry at that index is the
+			// first entry at the depth of the event which follows it, so the subtree is [index, subtree_end[index] + 1).
+			std::vector<std::size_t> subtree_end;
+			// The time of the end marker of the subtree of the event at the index.
+			std::vector<DurationSec> subtree_end_time;
+
+			void Build()
+			{
+				constexpr std::size_t invalid = std::numeric_limits<std::size_t>::max();
+
+				std::size_t count = scope.view.size();
+				std::size_t last = count == 0 ? 0 : count - 1;
+				subtree_end.assign(count, last);
+				subtree_end_time.assign(count, count == 0 ? DurationSec::zero() : scope.view[last].time);
+
+				// The event of every depth which is still open, the end marker at the depth of the event closes it.
+				std::vector<std::size_t> open;
+				for (std::size_t index = 0; index < count; ++index)
+				{
+					auto const& entry = scope.view[index];
+					if (!entry.event_id)
+					{
+						// The end marker of the event at the same depth, the subtree of that event ends here.
+						if (entry.depth < open.size() && open[entry.depth] != invalid)
+						{
+							std::size_t begin = open[entry.depth];
+							subtree_end[begin] = index;
+							subtree_end_time[begin] = entry.time;
+							open.resize(entry.depth);
+						}
+						continue;
+					}
+
+					if (open.size() <= entry.depth)
+					{
+						open.resize(entry.depth + 1, invalid);
+					}
+					open[entry.depth] = index;
+				}
+			}
+
+			ThreadCPUEventView::EventView MakeView(std::size_t index) const
+			{
+				auto const& entry = scope.view[index];
+				return ThreadCPUEventView::EventView{
+					entry.event_id,
+					{ index, subtree_end[index] + 1 },
+					{ entry.time, subtree_end_time[index] },
+					entry.depth
+				};
+			}
+		};
+
+		// Whether the event carries the chain of the P condition as its ancestors, in the order of the call. The events
+		// which are not a part of the chain may be between the elements of it, and the nearest match of the deepest
+		// element is the one which is tried first. The walk is greedy because the chain only has to be completed: the
+		// nearest ancestor which matches an element is the best candidate for it, every element above it is still
+		// searched above that candidate.
+		bool MatchParentChain(
+			ThreadCPUEventView event_scope,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			ThreadCPUEventView::EventView event
+		)
+		{
+			ThreadCPUEventView::EventView current = event;
+			for (std::size_t index = chain.size(); index-- > 0;)
+			{
+				auto parent = event_scope.FindParentEvent(chain[index].GetEventIDs(), current);
+				if (!parent)
+				{
+					return false;
+				}
+				current = parent;
+			}
+			return true;
+		}
+
+		// The form of MatchParentChain() which the one-pass walk uses: the ancestors of the event are the entries
+		// below valid_size of the FindResult stack, from the root to the parent, so no parent event is looked up and
+		// no parent EventView is built. The chain is still tried from its deepest element to its root, and the
+		// nearest ancestor which matches an element is the candidate for it.
+		bool MatchParentChainFromStack(
+			std::span<ThreadCPUEventView::FindResult const> stack,
+			std::size_t valid_size,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain
+		)
+		{
+			assert(valid_size <= stack.size());
+			std::size_t stack_index = std::min(valid_size, stack.size());
+			for (std::size_t chain_index = chain.size(); chain_index-- > 0;)
+			{
+				auto event_ids = chain[chain_index].GetEventIDs();
+				bool is_found = false;
+				while (stack_index > 0)
+				{
+					--stack_index;
+					auto const& entry = stack[stack_index];
+					if (
+						event_ids.empty()
+						|| std::find(event_ids.begin(), event_ids.end(), entry.event_id) != event_ids.end()
+						)
+					{
+						is_found = true;
+						break;
+					}
+				}
+
+				if (!is_found)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// The caches of the P and the C chain of one query during one tree walk. The walk reports an event when it
+		// ends, so it only ever moves to an ancestor of the previous event after it moves up. A parent chain which
+		// did not match stays false for every ancestor, and a child chain which matched stays true for every
+		// ancestor. Each result is kept with the range of the event which proved it, and it is reused only when the
+		// current event contains that range and is shallower, which is the ancestry which the postorder walk keeps.
+		bool MatchChildChainDirect(
+			ThreadCPUEventView event_scope,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			std::size_t chain_index,
+			ThreadCPUEventView::EventView parent
+		);
+
+		struct ChainCache
+		{
+			bool is_parent_false = false;
+			std::size_t parent_false_depth = 0;
+			Potato::Misc::IndexSpan<> parent_false_range;
+			bool is_child_true = false;
+			std::size_t child_true_depth = 0;
+			Potato::Misc::IndexSpan<> child_true_range;
+		};
+
+		bool MatchParentChainCached(
+			std::span<ThreadCPUEventView::FindResult const> stack,
+			std::size_t valid_size,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			std::size_t depth,
+			Potato::Misc::IndexSpan<> event_range,
+			ChainCache& cache
+		)
+		{
+			if (
+				cache.is_parent_false
+				&& depth < cache.parent_false_depth
+				&& event_range.IsContainsOrEqual(cache.parent_false_range)
+				)
+			{
+				return false;
+			}
+
+			bool result = MatchParentChainFromStack(stack, valid_size, chain);
+			if (!result)
+			{
+				cache.is_parent_false = true;
+				cache.parent_false_depth = depth;
+				cache.parent_false_range = event_range;
+			}
+			return result;
+		}
+
+		bool MatchChildChainCached(
+			ThreadCPUEventView event_scope,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			ThreadCPUEventView::EventView event,
+			ChainCache& cache
+		)
+		{
+			if (
+				cache.is_child_true
+				&& event.depth < cache.child_true_depth
+				&& event.index_range.IsContainsOrEqual(cache.child_true_range)
+				)
+			{
+				return true;
+			}
+
+			bool result = MatchChildChainDirect(event_scope, chain, 0, event);
+			if (result)
+			{
+				cache.is_child_true = true;
+				cache.child_true_depth = event.depth;
+				cache.child_true_range = event.index_range;
+			}
+			return result;
+		}
+
+		// Whether the event carries the chain of the C condition as its descendants, in the order of the call. The
+		// events which are not a part of the chain may be between the elements of it. The elements of the chain have to
+		// be nested into each other, so the search of the next element is limited to the subtree of the candidate which
+		// matched the element before it.
+		bool MatchChildChain(
+			EventTreeCursor const& cursor,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			std::size_t chain_index,
+			std::size_t begin,
+			std::size_t end
+		)
+		{
+			if (chain_index >= chain.size())
+			{
+				return true;
+			}
+
+			auto const& node = chain[chain_index];
+			for (std::size_t index = begin; index < end; ++index)
+			{
+				auto const& entry = cursor.scope.view[index];
+				if (!entry.event_id || !IsEventMatched(node, entry.event_id))
+				{
+					continue;
+				}
+
+				if (chain_index + 1 == chain.size())
+				{
+					return true;
+				}
+
+				if (MatchChildChain(cursor, chain, chain_index + 1, index + 1, cursor.subtree_end[index]))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// The direct form of MatchChildChain(): it searches the descendants with the lookup of ThreadCPUEventView
+		// instead of the prepared subtree ranges of an EventTreeCursor. The C condition is rare, so the few subtree
+		// scans which it needs are cheaper than preparing the whole tree.
+		bool MatchChildChainDirect(
+			ThreadCPUEventView event_scope,
+			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
+			std::size_t chain_index,
+			ThreadCPUEventView::EventView parent
+		)
+		{
+			if (chain_index >= chain.size())
+			{
+				return true;
+			}
+
+			auto const& node = chain[chain_index];
+			auto event_ids = node.GetEventIDs();
+			auto candidate = event_scope.FindChildEvent(event_ids, parent);
+			while (candidate)
+			{
+				if (chain_index + 1 == chain.size())
+				{
+					return true;
+				}
+
+				if (MatchChildChainDirect(event_scope, chain, chain_index + 1, candidate))
+				{
+					return true;
+				}
+
+				// The next candidate of the same element is searched after the whole subtree of the candidate which
+				// failed. A nested candidate of the same element can not succeed when the outer one failed: the search
+				// for the next element already covers the whole subtree of the outer candidate.
+				candidate = event_scope.FindNextEvent(
+					event_ids,
+					{ candidate.index_range.End(), parent.index_range.End() }
+				);
+			}
+			return false;
+		}
+
+		// Whether the element merges every event which it matches into one statistic. The mapping reports the nested
+		// matches as well; the caller collapses them into the outer one.
+		bool IsMergedKind(EventQuery::ChainElement::Kind kind)
+		{
+			return kind == EventQuery::ChainElement::Kind::QueryAndStatisticMerged;
+		}
+
+		// What the walk of the query does after one match which satisfies the P and the C condition.
+		enum class MatchWalkAction : std::uint8_t
+		{
+			// Search the rest of the tree.
+			Continue,
+			// The question of the walk is answered, the rest of the tree is not searched.
+			Stop,
+		};
+
+		// Walk every event which the chain element of the query matches, using the subtree ranges which the
+		// EventTreeCursor prepared. This is the walk of FindMatchedQuery(), which only asks whether the tree carries
+		// a match; ForEachMatchedEvent() uses ThreadCPUEventView::ForEachEvent() instead. The matched event counts,
+		// its children are searched as well, and the callback decides whether the walk continues. It is only called
+		// for the events whose P and C conditions are satisfied.
+		template<typename CallbackT>
+		bool WalkQueryMatches(EventTreeCursor& cursor, EventQueryMapping::Query const& query, CallbackT&& callback)
+		{
+			if (query.nodes.empty())
+			{
+				return false;
+			}
+
+			auto const& main_node = query.nodes.front();
+
+			bool matched = false;
+			std::size_t index = 0;
+			while (index < cursor.scope.view.size())
+			{
+				auto const& entry = cursor.scope.view[index];
+				if (!entry.event_id)
+				{
+					++index;
+					continue;
+				}
+
+				if (!IsEventMatched(main_node, entry.event_id))
+				{
+					++index;
+					continue;
+				}
+
+				auto event_view = cursor.MakeView(index);
+				if (!query.parent_nodes.empty() && !MatchParentChain(cursor.scope, query.parent_nodes, event_view))
+				{
+					++index;
+					continue;
+				}
+
+				if (!query.child_nodes.empty() && !MatchChildChain(cursor, query.child_nodes, 0, index + 1, cursor.subtree_end[index]))
+				{
+					++index;
+					continue;
+				}
+
+				matched = true;
+				if (callback(event_view) == MatchWalkAction::Stop)
+				{
+					break;
+				}
+
+				++index;
+			}
+
+			return matched;
 		}
 	}
 
@@ -32,20 +403,31 @@ namespace UEBabyPram::InsightFilter
 	{
 		for (auto& query : in_config.queries)
 		{
+			assert(query.chain.size() == 1);
+
 			// The query is turned into the query system of the mapping, the regular expressions of its
 			// chain are kept, they are the place where the ids of the events are collected.
 			auto& target = queries.emplace_back(&resource);
 			target.thread_matcher = std::move(query.thread_matcher);
 			target.time_ranges.assign(query.time_ranges.begin(), query.time_ranges.end());
-			target.time_condition = query.time_condition;
 
-			for (auto& element : query.chain)
+			auto add_nodes = [&](
+				std::vector<EventQuery::ChainElement>& elements,
+				std::pmr::vector<ChainNode>& nodes,
+				bool is_condition
+			)
 			{
-				auto& node = target.nodes.emplace_back(&resource);
-				node.kind = element.kind;
-				node.matcher = std::move(element.matcher);
-				assert(node.matcher || IsAnyChainElementKind(node.kind));
-			}
+				for (auto& element : elements)
+				{
+					auto& node = nodes.emplace_back(&resource);
+					node.kind = is_condition ? EventQuery::ChainElement::Kind::ConditionOnly : element.kind;
+					node.matcher = std::move(element.matcher);
+				}
+			};
+
+			add_nodes(query.chain, target.nodes, false);
+			add_nodes(query.parent_chain, target.parent_nodes, true);
+			add_nodes(query.child_chain, target.child_nodes, true);
 		}
 	}
 
@@ -61,62 +443,68 @@ namespace UEBabyPram::InsightFilter
 		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
 		{
 			auto& query = queries[query_index];
-			for (std::size_t node_index = 0; node_index < query.nodes.size(); ++node_index)
+
+			auto add_nodes = [&](std::pmr::vector<ChainNode>& nodes, bool is_chain)
 			{
-				auto& node = query.nodes[node_index];
-
-				// The element which matches any event carries no regular expression, so no name has to be matched
-				// for it. Only the element which collects the timing exports the event, and it keeps no id: every
-				// event matches it, so the caller is the one which resolves an event once.
-				if (!node.matcher)
+				for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index)
 				{
-					if (!IsStatisticKind(node.kind))
+					auto& node = nodes[node_index];
+
+					// The element which matches any event carries no regular expression, so no name has to be matched
+					// for it. Only the chain element collects the timing, the elements of the conditions only complete
+					// the condition.
+					if (node.matcher == nullptr)
+					{
+						result.is_matched = true;
+						if (is_chain && IsStatisticKind(node.kind))
+						{
+							result.is_exported = true;
+							if (visitor)
+							{
+								visitor(id, query_index, node_index);
+							}
+						}
+						continue;
+					}
+
+					// The whole name has to be matched, the same as the name of a thread.
+					if (!IsEventNameMatched(*node.matcher, event_name))
 					{
 						continue;
 					}
 
+					// The element resolves every id only once: an id which the element already carries is not added
+					// again, and it is neither reported as matched nor exported again, so a name which is discovered
+					// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
+					// which has already deduplicated the events skips the lookup, which is the price of the dedup.
+					if (!skip_dedup)
+					{
+						if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
+						{
+							result.is_marked = true;
+							continue;
+						}
+					}
+
+					node.event_ids.push_back(id);
 					result.is_matched = true;
-					result.is_exported = true;
-					if (visitor)
-					{
-						visitor(id, query_index, node_index);
-					}
-					continue;
-				}
 
-				// The whole name has to be matched, the same as the name of a thread.
-				if (!IsEventNameMatched(*node.matcher, event_name))
-				{
-					continue;
-				}
-
-				// The element resolves every id only once: an id which the element already carries is not added
-				// again, and it is neither reported as matched nor exported again, so a name which is discovered
-				// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
-				// which has already deduplicated the events skips the lookup, which is the price of the dedup.
-				if (!skip_dedup)
-				{
-					if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
+					// Only the chain element whose timing is collected exports the event, the elements of the P and the
+					// C condition resolve the condition without exporting anything.
+					if (is_chain && IsStatisticKind(node.kind))
 					{
-						result.is_marked = true;
-						continue;
+						result.is_exported = true;
+						if (visitor)
+						{
+							visitor(id, query_index, node_index);
+						}
 					}
 				}
+			};
 
-				node.event_ids.push_back(id);
-				result.is_matched = true;
-
-				// Only the element whose timing is collected exports the event, the elements which are only a part
-				// of the call chain resolve the chain without exporting anything.
-				if (IsStatisticKind(node.kind))
-				{
-					result.is_exported = true;
-					if (visitor)
-					{
-						visitor(id, query_index, node_index);
-					}
-				}
-			}
+			add_nodes(query.nodes, true);
+			add_nodes(query.parent_nodes, false);
+			add_nodes(query.child_nodes, false);
 		}
 
 		return result;
@@ -175,30 +563,17 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		// Whether the whole call chain of a query is matched inside the tree, the chain of a query which only
-		// carries query elements reports no occurrence, so the visitor alone can not tell whether it is
-		// matched.
+		// The stack is owned by the mapping and is cleared and sized once for this tree. ForEachEvent() fills it
+		// from the begin of every event, so the parent and the P chain of a match are read from it directly.
+		find_stack.clear();
+		find_stack.resize(event_scope.max_depth + 1);
+
 		bool is_chain_matched = false;
-
-		struct FindedNodeStack
-		{
-			ThreadCPUEventView::EventView event_view;
-			std::size_t node_index = 0;
-			EventQuery::ChainElement::Kind kind = EventQuery::ChainElement::Kind::QueryOnly;
-			// Whether an occurrence of this element has been reported for the chain which it is a part of,
-			// it keeps the element above from being reported again when the chain is completed more than
-			// once inside the subtree of that occurrence.
-			bool has_export = false;
-		};
-
-		// The chain which is being matched, every entry is one matched element of the chain, and the
-		// entries of a query are contiguous from the first element of the chain.
-		std::vector<FindedNodeStack> finded_stack;
 
 		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
 		{
 			auto const& query = queries[query_index];
-			assert(!query.nodes.empty());
+			assert(query.nodes.size() == 1);
 
 			// A query which carries no thread condition counts every thread, and a query which carries no
 			// time range counts every occurrence, so the two conditions only filter the queries which
@@ -209,405 +584,85 @@ namespace UEBabyPram::InsightFilter
 			}
 
 			// The tree can only carry an occurrence which the time conditions of the query accept when one of the
-			// ranges overlaps it, which is checked for the Time and for the ITime condition at once.
+			// ranges overlaps it, which is checked for both of the brackets at once.
 			if (!IsTreeTimeMatched(query, *tree_time_range))
 			{
 				continue;
 			}
 
-			// An element whose regular expression matched no event never completes the chain, so the chain
-			// of the query can not be matched in this tree at all. The element which matches any event
-			// never carries an id, it is always resolvable.
-			bool chain_resolvable = true;
-			for (auto const& node : query.nodes)
-			{
-				if (!IsAnyChainElementKind(node.kind) && node.event_ids.empty())
-				{
-					chain_resolvable = false;
-					break;
-				}
-			}
-
-			if (!chain_resolvable)
+			if (!IsQueryResolvable(query))
 			{
 				continue;
 			}
 
-			finded_stack.clear();
+			auto const& main_node = query.nodes.front();
+			bool is_merged = IsMergedKind(main_node.kind);
+			ChainCache chain_cache;
 
-			// The first candidate of the first element of the chain, its next candidate is searched after
-			// the whole subtree of this one, which is done by the backtrack below.
-			auto first_candidate = event_scope.FindChildEvent(query.nodes[0].GetEventIDs());
-			if (first_candidate)
-			{
-				finded_stack.emplace_back(FindedNodeStack{ first_candidate, 0, query.nodes[0].kind, false });
-			}
-
-			while (!finded_stack.empty())
-			{
-				auto& top = finded_stack.back();
-				assert(top.event_view);
-
-				if (top.node_index + 1 < query.nodes.size())
+			event_scope.ForEachEvent(
+				main_node.GetEventIDs(),
+				find_stack,
+				[&](ThreadCPUEventView::EventView const& event_view, std::size_t valid_size)
 				{
-					// The candidate of the next element is searched inside the subtree of the element before
-					// it, so the events which are not a part of the chain may be between them.
-					auto const& next_node = query.nodes[top.node_index + 1];
-					auto child_candidate = event_scope.FindChildEvent(next_node.GetEventIDs(), top.event_view);
-					if (child_candidate)
+					// The P and the C condition are only evaluated for an occurrence which the time condition selects.
+					if (!IsTimeRangeMatched(query, event_view.time_range))
 					{
-						finded_stack.emplace_back(FindedNodeStack{
-							child_candidate,
-							top.node_index + 1,
-							next_node.kind,
-							false
-							}
-						);
-						continue;
+						return true;
 					}
-				}
-				else {
-					// The whole chain is matched, so the chain of the query is reported as matched, and every
-					// statistic element of it reports its occurrence: the occurrence is filtered by the time ranges
-					// of the query, an occurrence whose time range overlaps none of them is not counted, and an
-					// element which already reported an occurrence of this chain is skipped.
+
+					if (
+						!query.parent_nodes.empty()
+						&& !MatchParentChainCached(
+							std::span<ThreadCPUEventView::FindResult const>{ find_stack },
+							valid_size,
+							query.parent_nodes,
+							event_view.depth,
+							event_view.index_range,
+							chain_cache
+						)
+						)
+					{
+						return true;
+					}
+
+					if (
+						!query.child_nodes.empty()
+						&& !MatchChildChainCached(event_scope, query.child_nodes, event_view, chain_cache)
+						)
+					{
+						return true;
+					}
+
 					is_chain_matched = true;
-					for (auto& stack_ite : finded_stack)
-					{
-						if (
-							IsStatisticKind(stack_ite.kind)
-							&& !stack_ite.has_export
-							)
-						{
-							stack_ite.has_export = true;
-							if (IsTimeRangeMatched(query, stack_ite.event_view.time_range))
-							{
-								visitor(
-									EventMatch{
-										stack_ite.event_view,
-										query_index,
-										stack_ite.node_index
-									}
-								);
-							}
-						}
-					}
+					visitor(EventMatch{ event_view, query_index, 0, is_merged });
+					return true;
 				}
-
-				// Backtrack: the chain is enumerated again with the next candidate of the deepest element,
-				// and the elements below it are searched again from that candidate, so every combination of
-				// the chain is visited. The next candidate is searched after the whole subtree of the
-				// element which is left, inside the subtree of the element which holds it, or in the whole
-				// stack tree for the first element of the chain, so the candidates of one element are
-				// pairwise disjoint and an event is never a candidate of an element twice. The next
-				// candidate of the first element is what keeps the search going after the subtree of a
-				// first element is done, without it the query would only visit the first chain of the tree.
-				while (!finded_stack.empty())
-				{
-					auto left_element = finded_stack.back();
-					finded_stack.pop_back();
-
-					std::size_t search_end = finded_stack.empty()
-						? event_scope.view.size()
-						: finded_stack.back().event_view.index_range.End();
-
-					auto next_candidate = event_scope.FindNextEvent(
-						query.nodes[left_element.node_index].GetEventIDs(),
-						{ left_element.event_view.index_range.End(), search_end }
-					);
-
-					if (next_candidate)
-					{
-						finded_stack.emplace_back(FindedNodeStack{
-							next_candidate,
-							left_element.node_index,
-							query.nodes[left_element.node_index].kind,
-							false
-							}
-						);
-						break;
-					}
-				}
-			}
+			);
 		}
 
 		return is_chain_matched;
 	}
 
-	bool EventQueryMapping::ForEachMatchedCapture(ThreadCPUEventView event_scope, CaptureVisitorT visitor) const
+	bool EventQueryMapping::IsQueryResolvable(Query const& query)
 	{
-		if (!visitor || queries.empty())
+		// An element whose regular expression matched no event never matches, so a query which carries such an
+		// element can not match the tree at all. The element which matches any event carries no id, it is always
+		// resolvable.
+		auto is_resolvable = [](std::pmr::vector<ChainNode> const& nodes)
 		{
-			return false;
-		}
-
-		// The whole stack tree is the range which the time conditions are checked against first, a query
-		// whose time ranges do not overlap the tree can not capture any occurrence of it.
-		auto tree_time_range = event_scope.GetTimeRange();
-		if (!tree_time_range)
-		{
-			return false;
-		}
-
-		// Whether the whole call chain of a query is matched inside the tree, the chain of a query which only
-		// carries query elements captures no node, so the visitor alone can not tell whether it is matched.
-		bool is_chain_matched = false;
-
-		struct FindedNodeStack
-		{
-			ThreadCPUEventView::EventView event_view;
-			std::size_t node_index = 0;
-			EventQuery::ChainElement::Kind kind = EventQuery::ChainElement::Kind::QueryOnly;
+			for (auto const& node : nodes)
+			{
+				if (node.matcher && node.event_ids.empty())
+				{
+					return false;
+				}
+			}
+			return true;
 		};
 
-		// The chain which is being matched, every entry is one matched element of the chain, and the
-		// entries of a query are contiguous from the first element of the chain.
-		std::vector<FindedNodeStack> finded_stack;
-
-		// The captured nodes of the completion which is being reported, and the node ranges of the
-		// completions which have already been reported. Two completions which capture the same events
-		// produce the same report, so only the first one of them is reported.
-		std::vector<CaptureMatch> captured;
-		std::vector<std::vector<std::size_t>> captured_ranges;
-
-		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
-		{
-			auto const& query = queries[query_index];
-			assert(!query.nodes.empty());
-
-			// A query which carries no thread condition counts every thread, and a query which carries no
-			// time range counts every occurrence, so the two conditions only filter the queries which
-			// carry them.
-			if (!IsThreadMatched(query, event_scope.thread_id))
-			{
-				continue;
-			}
-
-			// The tree can only carry an occurrence which the time conditions of the query accept when one of the
-			// ranges overlaps it, which is checked for the Time and for the ITime condition at once.
-			if (!IsTreeTimeMatched(query, *tree_time_range))
-			{
-				continue;
-			}
-
-			// An element whose regular expression matched no event never completes the chain, so the chain
-			// of the query can not be matched in this tree at all. The element which matches any event
-			// never carries an id, it is always resolvable.
-			bool chain_resolvable = true;
-			for (auto const& node : query.nodes)
-			{
-				if (!IsAnyChainElementKind(node.kind) && node.event_ids.empty())
-				{
-					chain_resolvable = false;
-					break;
-				}
-			}
-
-			if (!chain_resolvable)
-			{
-				continue;
-			}
-
-			finded_stack.clear();
-
-			// The first candidate of the first element of the chain, its next candidate is searched after
-			// the whole subtree of this one, which is done by the backtrack below.
-			auto first_candidate = event_scope.FindChildEvent(query.nodes[0].GetEventIDs());
-			if (first_candidate)
-			{
-				finded_stack.emplace_back(FindedNodeStack{ first_candidate, 0, query.nodes[0].kind });
-			}
-
-			// The walk is the same as the walk of ForEachMatchedEvent(), but every completion is reported
-			// together with every captured node which it matched, instead of exporting the nodes one by one.
-			// The captured nodes of a completion are the ones which the elements whose timing is collected
-			// matched, and they are collected in the order of the call.
-			while (!finded_stack.empty())
-			{
-				auto& top = finded_stack.back();
-				assert(top.event_view);
-
-				if (top.node_index + 1 < query.nodes.size())
-				{
-					// The candidate of the next element is searched inside the subtree of the element before
-					// it, so the events which are not a part of the chain may be between them.
-					auto const& next_node = query.nodes[top.node_index + 1];
-					auto child_candidate = event_scope.FindChildEvent(next_node.GetEventIDs(), top.event_view);
-					if (child_candidate)
-					{
-						finded_stack.emplace_back(FindedNodeStack{
-							child_candidate,
-							top.node_index + 1,
-							next_node.kind
-							}
-						);
-						continue;
-					}
-				}
-				else {
-					// The whole chain is matched, so the captured nodes of the completion are reported once. The
-					// captured node is an event of every element whose timing is collected, and a chain which
-					// collects nothing only selects the tree.
-					is_chain_matched = true;
-
-					captured.clear();
-					for (auto& stack_ite : finded_stack)
-					{
-						if (IsStatisticKind(stack_ite.kind))
-						{
-							captured.push_back(CaptureMatch{ stack_ite.event_view, stack_ite.node_index });
-						}
-					}
-
-					if (!captured.empty())
-					{
-						// The query is a part of the key, because the same events may be captured by two
-						// queries, and the completions of two queries are not the same report.
-						std::vector<std::size_t> captured_range;
-						captured_range.reserve(captured.size() + 1);
-						captured_range.push_back(query_index);
-						for (auto& capture : captured)
-						{
-							captured_range.push_back(capture.event_view.index_range.Begin());
-						}
-
-						if (std::find(captured_ranges.begin(), captured_ranges.end(), captured_range) == captured_ranges.end())
-						{
-							captured_ranges.push_back(std::move(captured_range));
-							visitor(std::span<CaptureMatch const>{ captured });
-						}
-					}
-				}
-
-				// Backtrack: the chain is enumerated again with the next candidate of the deepest element,
-				// and the elements below it are searched again from that candidate, so every combination of
-				// the chain is visited. The next candidate is searched after the whole subtree of the
-				// element which is left, inside the subtree of the element which holds it, or in the whole
-				// stack tree for the first element of the chain, so the candidates of one element are
-				// pairwise disjoint and an event is never a candidate of an element twice.
-				while (!finded_stack.empty())
-				{
-					auto left_element = finded_stack.back();
-					finded_stack.pop_back();
-
-					std::size_t search_end = finded_stack.empty()
-						? event_scope.view.size()
-						: finded_stack.back().event_view.index_range.End();
-
-					auto next_candidate = event_scope.FindNextEvent(
-						query.nodes[left_element.node_index].GetEventIDs(),
-						{ left_element.event_view.index_range.End(), search_end }
-					);
-
-					if (next_candidate)
-					{
-						finded_stack.emplace_back(FindedNodeStack{
-							next_candidate,
-							left_element.node_index,
-							query.nodes[left_element.node_index].kind
-							}
-						);
-						break;
-					}
-				}
-			}
-		}
-
-		return is_chain_matched;
-	}
-
-	bool EventQueryMapping::HasCapture(std::size_t query_index) const
-	{
-		if (query_index >= queries.size())
-		{
-			return false;
-		}
-
-		for (auto const& node : queries[query_index].nodes)
-		{
-			if (IsStatisticKind(node.kind))
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	bool EventQueryMapping::IsChainMatched(ThreadCPUEventView event_scope, Query const& query)
-	{
-		assert(!query.nodes.empty());
-
-		// The chain is walked the same way as ForEachMatchedEvent() walks it, the candidate of an element is searched
-		// inside the subtree of the element before it, and the next candidate of an element is searched after the whole
-		// subtree of the candidate which was visited. The walk stops as soon as the whole chain is completed, because
-		// the only answer which is asked for is whether the chain is completed at all, so the rest of the combinations
-		// of the chain is not visited and no occurrence is exported.
-		struct FindedNode
-		{
-			ThreadCPUEventView::EventView event_view;
-			std::size_t node_index = 0;
-		};
-
-		std::vector<FindedNode> finded_stack;
-		finded_stack.reserve(query.nodes.size());
-
-		auto first_candidate = event_scope.FindChildEvent(query.nodes[0].GetEventIDs());
-		if (!first_candidate)
-		{
-			return false;
-		}
-
-		finded_stack.push_back(FindedNode{ first_candidate, 0 });
-
-		while (!finded_stack.empty())
-		{
-			std::size_t top_node_index = finded_stack.back().node_index;
-
-			if (top_node_index + 1 < query.nodes.size())
-			{
-				// The candidate of the next element is searched inside the subtree of the element before it, so the
-				// events which are not a part of the chain may be between them.
-				auto const& next_node = query.nodes[top_node_index + 1];
-				auto child_candidate = event_scope.FindChildEvent(next_node.GetEventIDs(), finded_stack.back().event_view);
-				if (child_candidate)
-				{
-					finded_stack.push_back(FindedNode{ child_candidate, top_node_index + 1 });
-					continue;
-				}
-			}
-			else {
-				// The whole chain is completed inside the tree, which is the answer of the walk: the tree satisfies the
-				// query, and the walk does not have to visit the other combinations of the chain.
-				return true;
-			}
-
-			// Backtrack to the next candidate of the deepest element which still carries one, the same as
-			// ForEachMatchedEvent() does, so the candidates of one element are pairwise disjoint and no event is tried
-			// twice as the same element.
-			while (!finded_stack.empty())
-			{
-				auto left_element = finded_stack.back();
-				finded_stack.pop_back();
-
-				std::size_t search_end = finded_stack.empty()
-					? event_scope.view.size()
-					: finded_stack.back().event_view.index_range.End();
-
-				auto next_candidate = event_scope.FindNextEvent(
-					query.nodes[left_element.node_index].GetEventIDs(),
-					{ left_element.event_view.index_range.End(), search_end }
-				);
-
-				if (next_candidate)
-				{
-					finded_stack.push_back(FindedNode{ next_candidate, left_element.node_index });
-					break;
-				}
-			}
-		}
-
-		return false;
+		return is_resolvable(query.nodes)
+			&& is_resolvable(query.parent_nodes)
+			&& is_resolvable(query.child_nodes);
 	}
 
 	std::optional<std::size_t> EventQueryMapping::FindMatchedQuery(ThreadCPUEventView event_scope) const
@@ -625,10 +680,12 @@ namespace UEBabyPram::InsightFilter
 			return std::nullopt;
 		}
 
+		EventTreeCursor cursor{ event_scope };
+
 		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
 		{
 			auto const& query = queries[query_index];
-			assert(!query.nodes.empty());
+			assert(query.nodes.size() == 1);
 
 			// A query which carries no thread condition counts every thread, and a query which carries no time range
 			// counts every occurrence, so the two conditions only filter the queries which carry them.
@@ -638,31 +695,20 @@ namespace UEBabyPram::InsightFilter
 			}
 
 			// The tree can only carry an occurrence which the time conditions of the query accept when one of the
-			// ranges overlaps it, which is checked for the Time and for the ITime condition at once.
+			// ranges overlaps it, which is checked for both of the brackets at once.
 			if (!IsTreeTimeMatched(query, *tree_time_range))
 			{
 				continue;
 			}
 
-			// An element whose regular expression matched no event never completes the chain, so the chain of the query
-			// can not be matched in this tree at all. The element which matches any event never carries an id, it is
-			// always resolvable.
-			bool chain_resolvable = true;
-			for (auto const& node : query.nodes)
-			{
-				if (!IsAnyChainElementKind(node.kind) && node.event_ids.empty())
-				{
-					chain_resolvable = false;
-					break;
-				}
-			}
-
-			if (!chain_resolvable)
+			if (!IsQueryResolvable(query))
 			{
 				continue;
 			}
 
-			if (IsChainMatched(event_scope, query))
+			// The walk stops at the first match instead of enumerating every match of the tree, which is what the
+			// judge needs: the tree is kept by the query, the report does not read the matches.
+			if (WalkQueryMatches(cursor, query, [](ThreadCPUEventView::EventView const&) { return MatchWalkAction::Stop; }))
 			{
 				return query_index;
 			}
@@ -671,7 +717,6 @@ namespace UEBabyPram::InsightFilter
 		return std::nullopt;
 	}
 
-
 	bool EventQueryMapping::IsMatched(ThreadCPUEventView event_scope) const
 	{
 		return FindMatchedQuery(event_scope).has_value();
@@ -679,48 +724,47 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::IsTimeRangeMatched(Query const& query, Potato::Misc::IndexSpan<DurationSec> time_range)
 	{
-		switch (query.time_condition)
+		// A query which carries no time condition counts every occurrence.
+		if (query.time_ranges.empty())
 		{
-		case EventQuery::TimeConditionKind::None:
-			// A query which carries no time condition counts every occurrence.
 			return true;
-		case EventQuery::TimeConditionKind::Overlap:
-			// Time: the occurrence is counted when its time range overlaps one of the slices, so an occurrence which
-			// crosses the boundary of a slice is counted with its whole time.
-			for (auto const& time_slice : query.time_ranges)
-			{
-				if (time_slice.IsOverlap(time_range))
-				{
-					return true;
-				}
-			}
-			return false;
-		case EventQuery::TimeConditionKind::Contained:
-			// ITime: the occurrence is counted only when one of the slices contains it or is equal to it, so a part of it
-			// which crosses the boundary of a slice is not counted at all.
-			for (auto const& time_slice : query.time_ranges)
-			{
-				if (time_slice.IsContainsOrEqual(time_range))
-				{
-					return true;
-				}
-			}
-			return false;
 		}
 
-		return true;
+		for (auto const& slice : query.time_ranges)
+		{
+			switch (slice.kind)
+			{
+			case EventQuery::TimeRangeKind::Contained:
+				// [begin, end]: the whole time range of the occurrence has to be inside the range.
+				if (slice.range.IsContainsOrEqual(time_range))
+				{
+					return true;
+				}
+				break;
+			case EventQuery::TimeRangeKind::Overlap:
+				// (begin, end): an overlap is enough, so an occurrence which crosses the boundary of the range is
+				// counted with its whole time.
+				if (slice.range.IsOverlap(time_range))
+				{
+					return true;
+				}
+				break;
+			}
+		}
+
+		return false;
 	}
 
 	bool EventQueryMapping::IsTreeTimeMatched(Query const& query, Potato::Misc::IndexSpan<DurationSec> tree_time_range)
 	{
-		if (query.time_condition == EventQuery::TimeConditionKind::None)
+		if (query.time_ranges.empty())
 		{
 			return true;
 		}
 
-		for (auto const& time_slice : query.time_ranges)
+		for (auto const& slice : query.time_ranges)
 		{
-			if (time_slice.IsOverlap(tree_time_range))
+			if (slice.range.IsOverlap(tree_time_range))
 			{
 				return true;
 			}
@@ -738,23 +782,33 @@ namespace UEBabyPram::InsightFilter
 
 		auto const& query = queries[query_index];
 
-		// Only the ITime condition selects the tree itself, the Time condition selects the trees which its slices
-		// overlap, which is what FindMatchedQuery() has already decided.
-		if (query.time_condition != EventQuery::TimeConditionKind::Contained)
+		if (query.time_ranges.empty())
 		{
 			return true;
 		}
 
-		for (auto const& time_slice : query.time_ranges)
+		for (auto const& slice : query.time_ranges)
 		{
-			if (time_slice.IsContainsOrEqual(tree_time_range))
+			if (slice.kind == EventQuery::TimeRangeKind::Contained)
 			{
-				return true;
+				// [begin, end]: the whole tree has to be inside the range.
+				if (slice.range.IsContainsOrEqual(tree_time_range))
+				{
+					return true;
+				}
+			}
+			else {
+				// (begin, end): the tree only has to overlap the range.
+				if (slice.range.IsOverlap(tree_time_range))
+				{
+					return true;
+				}
 			}
 		}
 
 		return false;
 	}
+
 	bool EventQueryMapping::IsThreadMatched(ThreadID thread_id) const
 	{
 		for (auto const& query : queries)

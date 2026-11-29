@@ -45,30 +45,37 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   The default mode reports the GameThread frames, the other modes report what an option asks for and
   only one of them runs at a time. Every report goes to the log unless -o or -a names a file.
 
-  Query, which the modes -es, -ed, -ef, -ms, -mv and -cs carry:
-    <query>   := <chain> [ '&' ( Time | ITime ) '=' <slices> ] [ '&' Thread=(^regex^) ]
-                     [ '&' Tracker=(^regex^) ]
+  Query, which the modes -es, -ex, -ed, -ef, -ms, -mv, -cs and -bm carry:
+    <query>   := <element> [ '&' <condition> ]*
+    <condition> := Time '=' ( '[' <time> ',' <time> ']' | '(' <time> ',' <time> ')' )+
+                 | 'P' ':' <chain>
+                 | 'C' ':' <chain>
+                 | 'Thread' '=' (^regex^)
+                 | 'Tracker' '=' (^regex^)
     <chain>   := <element> ( '->' <element> )*
-    <element> := % | %% | (^regex^) | [^regex^] | %[^regex^]
-    <slices>  := '[' <time> ',' <time> ']' ...     <time> := 90s | 1m30s | 1m30.5s | 30.5s
+    <element> := % | %% | (^regex^) | %(^regex^)
+    <time>    := 90s | 1m30s | 1m30.5s | 30.5s
 
-    Every regular expression matches the whole name, and the default mode takes no regular
-    expression: its GameThread is the thread whose name is exactly GameThread.
-    The chain is the call chain of the events, and
-    the chain of a memory tag is the segments of its name, so (^A^)->(^B^) selects A/B exactly; %
-    matches any event or any segment, which is the way to walk one level deeper. %% matches any
-    event and collects its timing, one statistic per event name. The pattern .* matches every name,
-    so (^.*^) is read as %, [^.*^] is read as %%, and %[^.*^] is read as the merged statistic of
-    every event; none of the three carries a regular expression.
-    Time selects an occurrence when its time range overlaps a slice, ITime selects it only when a
-    slice contains it or is equal to it. The parsers of the memory channel read the time point of a
-    snapshot instead of a range, so Time and ITime select the same snapshots there.
+    The query chain carries one element, the chain of the P and the C condition may carry more of
+    them. Every regular expression matches the whole name of an event. (^regex^) counts every
+    matched event by its name, % is the same as (^.*^), %(^regex^) merges every matched event into
+    one statistic, and %% is the same as %(^.*^). The matching is recursive: the children of a
+    matched event are searched as well, but a child whose event id is the same as the id of its
+    parent is not counted (its own children are still searched).
+    P: and C: take a chain of elements and require the matched event to carry it as its ancestors
+    (P) or as its descendants (C); the events which only complete that chain are not counted.
+    Time: [a, b] counts an occurrence only when its whole time range is inside the range, (a, b)
+    counts it when the range overlaps it, and the ranges of one condition may mix the two brackets.
     Thread selects the thread of the call stacks, Tracker selects the memory tracker.
+    The memory modes read the name of a tag as its '/' separated segments: the single element matches
+    any one segment, P: requires the segments above it to carry the chain, and C: requires the
+    segments below it to carry the chain.
     Every mode reads only the conditions which it needs and rejects the others, so a query which
     was written for another mode is reported instead of selecting more data than expected:
-      -es, -ex, -ed, -ef  read the chain, Time/ITime and Thread
-      -ms, -mv       read the chain, Time/ITime and Tracker
-      -bm            reads one chain element, which matches the decoded bookmark text, and Time/ITime
+      -es, -ex, -ed, -ef  read Time, Thread, P and C
+      -ms, -mv       read Time, Tracker, P and C
+      -cs            reads Time and Thread, and only the '%' chain element
+      -bm            reads one chain element, which matches the decoded bookmark text, and Time
 )HELP">();
 
 			Log::LogTo<Log::DefaultLogFormatter, LR"HELP(
@@ -76,10 +83,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       Report the location of every event whose whole name is matched, -mlc limits the count.
 
   -es, --event_stat <query>
-      The statistics of every element which collects its timing ([^regex^] or %%): the count, the
-      total, the mean and the median duration, the top occurrences (-tx) and their duration
-      histogram (-dbc). The query may be given more than once, and every query keeps its own
-      statistics.
+      The statistics of the chain element: the count, the total, the mean and the median duration,
+      the top occurrences (-tx) and their duration histogram (-dbc). The query may be given more
+      than once, and every query keeps its own statistics.
 
   -ex, --exclude_stat <query>
       The event names whose highest Exclude Time is the largest, -xt limits how many names are
@@ -89,11 +95,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       standard deviation of the Exclude Time of every occurrence of the name.
 
   -ed, --event_detail <query>
-      The stack trees which complete the query, with the whole call tree of every one of them
-      (-mvc, -mnc and -md).
+      The matched events with their subtree, the events which only complete the P or the C
+      condition are left out (-mvc, -mnc and -md).
 
   -ef, --event_flame_graph <query>
-      The same trees folded into a flame graph, or into a folded stack file when -fs names one.
+      The same subtrees folded into a flame graph, or into a folded stack file when -fs names one.
 
   -ts, --thread_search <regex>
       Every thread whose whole name is matched.
@@ -105,8 +111,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       every thread is reported with its total and its per-core Active, Share and Count, ordered by
       the total Active. A thread is only counted when its info is discovered and its name matches
       Thread; an event whose thread has no info is skipped. The chain only accepts the '%' element
-      and is ignored; Time or ITime marks the time window (the whole range of the ContextSwitch
-      events when neither is given). An event which crosses the window boundary is clipped to it.
+      and is ignored; Time marks the time window (the whole range of the ContextSwitch events when
+      it is not given). The events are clipped to the window, and both brackets only describe the
+      window here.
 
   -ms, --memory_stat <query>
       The statistics of every memory tag which the query selects, per tracker: the first, the last,
@@ -135,9 +142,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 
   -bm, --bookmarks <query>
       The bookmark events whose decoded text is matched by the only element of the chain and whose
-      time point is inside one of the slices of Time or ITime. The two time conditions are the same
-      for a point; a query with no time condition selects every time. The report prints the event
-      time and text only, not the id or the call stack.
+      time point is inside one of the ranges of Time. Both brackets are the same for a point; a
+      query with no time condition selects every time. The report prints the event time and text
+      only, not the id or the call stack.
 
   --all_samples
       Split the time range which -mv selects into -mvp equal segments and report the four points
@@ -856,8 +863,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			{
 				if (i + 1 < argc)
 				{
-					// The query of a bookmark selects the event by its decoded text and by its time point, so the chain
-					// has exactly one element and the only condition which it may carry is Time or ITime.
+					// The query of a bookmark selects the event by its decoded text and by its time point, so only
+					// the Time condition is read; the chain carries one element by the grammar.
 					std::u8string query_text;
 					Encode::STDInputEncoder<char8_t>::EncodeTo(argv[i + 1], std::back_insert_iterator{ query_text });
 					auto query_result = ParseEventQuery(query_text);
@@ -874,12 +881,6 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					auto& query = std::get<EventQuery>(query_result);
 					if (!ReportRejectedQueryCondition(query, QueryConditionFlag::Time, L"-bm", L"--bookmarks"))
 					{
-						return -1;
-					}
-
-					if (query.chain.size() != 1)
-					{
-						Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-bm --bookmarks <query> : the chain must carry exactly one element, use -h for detailed help">();
 						return -1;
 					}
 

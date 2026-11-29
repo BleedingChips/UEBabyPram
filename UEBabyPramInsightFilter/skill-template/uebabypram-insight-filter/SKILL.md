@@ -20,7 +20,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 |------|------|------|
 | 默认 | 无 | 帧率分布 + 最长帧 + 帧内排除时间 |
 | 事件位置 | `-r <regex>` | 事件名 → 定义位置（`-mlc` 限数量） |
-| 事件统计 | `-es <query>` | 每个统计元素（`[^regex^]` / `%%`）：次数/总时长/均值/中位 + Top 出现 + 时长直方图 |
+| 事件统计 | `-es <query>` | 每个 query 的命中事件（按名分别统计或合并统计）：次数/总时长/均值/中位 + Top 出现 + 时长直方图 |
 | Exclude 排行 | `-ex <query>` | 按事件名取最高单次 ExcludeTime 排序（`-xt` 前 X，默认 50），输出最高值/范围/Duration 与该名次数/均值/中位/标准差 |
 | 详细调用树 | `-ed <query>` | 命中 query 的栈树（`-mvc`/`-mnc`/`-md` 限制规模） |
 | 火焰图 | `-ef <query>` | 折叠火焰图，`-fs` 导出折叠栈文件 |
@@ -30,7 +30,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | 内存时间线 | `-mv <query>` | 极点模式（输出极值点与过滤前总数，`-mvs` 过滤小斜率、`-mvp` 限制打印数）或 `--all_samples` 分段模式（每段起/末/最大/最小点 + 均值/中位数/标准差） |
 | 内存 spec | `-mt <regex>` | 命中的 tag / tracker / tag set |
 | 仅 tracker | `-mtt <regex>` | 只搜 memory tracker |
-| Bookmark | `-bm <query>` | 一层 Chain 匹配解码文本 + Time/ITime；只打印事件的时间与文本 |
+| Bookmark | `-bm <query>` | 一层 Chain 匹配解码文本 + Time；只打印事件的时间与文本 |
 
 `-r -es -ex -ed -ef -ts -cs -ms -mv -mt -mtt -bm` 互斥。
 
@@ -54,24 +54,35 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | `--all_samples` | `-mv` 分段模式：按 `-mvp` 段数均分时间，每段输出起/末/最大/最小点与统计 |
 | `-h` / `-v` | 帮助 / 版本 |
 
-## EventQuery 语法（`-es` / `-ed` / `-ef` / `-cs` / `-ms` / `-mv`）
+## EventQuery 语法（`-es` / `-ex` / `-ed` / `-ef` / `-cs` / `-ms` / `-mv` / `-bm`）
 
 ```
-<query>   := <chain> [ '&' ( Time | ITime ) '=' <slices> ] [ '&' Thread=(^regex^) ] [ '&' Tracker=(^regex^) ]
-<chain>   := <element> ( '->' <element> )*
-<element> := % | %% | (^regex^) | [^regex^] | %[^regex^]
-<slices>  := '[' <time> ',' <time> ']' ...      <time> := 90s | 1m30s | 1m30.5s | 30.5s
+<query>     := <element> [ '&' <condition> ]*
+<condition> := Time '=' ( '[' <time> ',' <time> ']' | '(' <time> ',' <time> ')' )+
+             | 'P' ':' <chain>
+             | 'C' ':' <chain>
+             | 'Thread' '=' (^regex^)
+             | 'Tracker' '=' (^regex^)
+<chain>     := <element> ( '->' <element> )*
+<element>   := % | %% | (^regex^) | %(^regex^)
+<time>      := 90s | 1m30s | 1m30.5s | 30.5s
 ```
 
-- **正则全量匹配**：`-r`、`-ts`、`-mt`/`-mtt` 接收的 regex 与 query 里所有 `^...^` 都是**整名匹配**（`RE2::FullMatch`），`.*` 才是“任意”。默认模式不接收 regex。
-- **元素**：`(^x^)` 只作为链的一环；`[^x^]` 额外统计耗时；`%[^x^]` 把命中的多个事件并成一个统计；`%` 匹配任意事件（链里用来跳层）；`%%` 匹配任意事件并按事件名分别统计耗时。
-- **`.*` 是任意事件的快捷写法**：`(^.*^)` 解析成 `%`，`[^.*^]` 解析成 `%%`，`%[^.*^]` 解析成“所有事件合并成一个统计”的快捷元素；三者都不再编译正则，选中的事件与原来相同，只是省掉了逐事件的正则匹配。
-- **`Time` / `ITime` 在 CPU 事件模式下不同**：`Time` = 事件时间范围与切片**相交**即选中（跨边界也计入，按整段计）；`ITime` = 事件时间范围必须**完全被某个切片包含**（或正好相等），跨边界的不算。**内存模式（`-ms`/`-mv`）下两者等价**——那里取的是快照的**时间点**，点落在切片内（含端点）即可，而「相交」与「包含」对一个点来说是同一件事。
-- **`Thread`** 匹配调用栈线程名；**`Tracker`** 匹配内存 tracker 名。
-- **不感兴趣的参数会被拒绝**（报错并退出，不会静默忽略）：
-  `-es`/`-ed`/`-ef` 接受 chain + Time + Thread；`-ms`/`-mv` 接受 chain + Time + Tracker。
-- 事件模式的链：元素按调用顺序匹配、允许中间夹其它事件；`[^.*^]`/`%%` 只命中树根（一次元素在一个子树里只匹配一次）。
-- **内存模式的链**：tag 名字就是父级路径，链必须**覆盖全名**：`(^A^)->(^B^)` 只选 `A/B`，不包含其子节点；`(^Mass^)->%` 选 Mass 下一层；要全部层级就用多条 query（`-mv "%" -mv "%->%" …`，同一 tag 只出现一次）。
+- **主 Chain 只有一层**：query 本身只允许一个元素；`->` 只用于 `P:` / `C:` 的值。
+- **元素含义**：
+  - `(^x^)`：命中的事件**按事件名分别统计**（只要正则匹配就统计），不再有“只作为链的一环、不统计”的写法。
+  - `%`：等价于 `(^.*^)`，命中所有事件并分别统计。
+  - `%(^x^)`：把命中的事件**合并成一个统计**；命中后把该事件视为整体，**跳过其子树**。
+  - `%%`：等价于 `%(^.*^)`，所有事件合并成一个统计；命中最外层后跳过其子树。
+  - `[]` 已移除：旧 `[^x^]` 改写为 `(^x^)`，旧 `%[^x^]` 改写为 `%(^x^)`。
+- **递归匹配**：命中一个事件后继续递归搜索它的子节点，所以嵌套在内部的命中也会被统计；但**子节点的事件 ID 与父节点相同时该节点不统计**，仍会继续搜索它自己的子节点（避免同名递归重复计数）。
+- **合并统计会跳过子树**：`%(^x^)` / `%%` 这类合并统计的元素命中一个事件后，把该事件当作一个整体事件统计，**不再搜索它的子事件**，避免合并时长被嵌套事件重复计算；`(^x^)` / `%` 这类按事件名分别统计的元素仍继续搜索子节点。
+- **`P:` / `C:`**：值是 chain（可多段，`->` 按调用顺序书写）。`P:` 要求被命中事件拥有匹配的**祖先链**，`C:` 要求拥有匹配的**后代链**，中间允许夹其它事件；仅为完成条件而命中的父子节点**不统计**。`P:` 与 `C:` 可同时给出；每个条件最多出现一次。
+- **`Time`**：`[a,b]` 要求事件的时间范围**完全落在**范围内；`(a,b)` 只要事件时间范围与范围**相交**即可。同一个 Time 条件内可混用两种括号，例如 `&Time=[0s,10s](20s,30s)`。`ITime` 已移除。
+- **条件顺序任意**：`Time` / `Thread` / `Tracker` / `P:` / `C:` 可按任意顺序写在元素之后。
+- **内存模式（`-ms` / `-mv`）**：tag 名按 `/` 分段，单个元素匹配**任意一段**；`P:` 要求被命中段的父段（以及更上层的连续段）匹配 chain，`C:` 要求子段（以及更下层的连续段）匹配 chain。
+- **整名匹配**：query 里的正则、`-r`、`-ts`、`-mt`/`-mtt` 都是**整名匹配**（`RE2::FullMatch`），`.*` 才是“任意”；内存模式对每个 `/` 分段做整段匹配。
+- **不感兴趣的参数会被拒绝**（报错并退出，不会静默忽略），见文末限制表。
 
 ## 各模式要点
 
@@ -98,7 +109,7 @@ Name:<X>, Count:<?>, Total D:<?>, Mean D:<?>, Median D:<?>, Std D:<?>, Total E:<
 <0..N> TName:<线程>, D:<?>, E:<?>, ENCS:<?>, CS:<?>, TR: [b, e]
 ```
 
-`D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx 1` 只留最长一次出现。时间条件过滤的是**发生**：`Time` 相交即计，`ITime` 要求整段落在切片内（同一时间片下 ITime 是 Time 的子集）。
+`D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx 1` 只留最长一次出现。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。
 
 `-csv` 列：`QueryIndex, Event, Kind, EventIdCount, OccurrenceCount, TotalD_ms, MeanD_ms, MedianD_ms, StdD_ms, TotalE_ms, MeanE_ms, Query`（`Kind` 为 `Name`/`Regex`，`Query` 是该行所属的 query 文本）。
 
@@ -118,7 +129,8 @@ ExcludeStatisticParser Output:
 
 每个视图中：`D` 该节点耗时、`E` 自耗时、`CS` 自耗时中的非 CPU 时间、`TR` 时间范围。
 
-- 时间片只决定**保留哪些树**：`Time` 保留与切片相交的树，`ITime` 只保留整棵树都落在某个切片内的树；被保留树的内容不裁剪。
+- 报告命中事件及其子树；嵌套的命中只会由最外层的命中报告一次。
+- 时间范围决定**保留哪些树**：`[]` 只保留整棵树都落在某个范围内的树，`()` 保留与范围相交的树；被保留树的内容不裁剪。
 - `-mnc` 超限时**整棵后续子树**都不打印，只留一个 `...`；`-md` 超深时**每层**各留一个 `...`。
 - `-mnc 0` 是「不限」而不是「不打印」：本 trace 的 1.5 秒尖峰帧单视图输出 **55,582 行**。常规用 `-mnc 100~500 -md 8~20`，需要全量再显式给 0。
 - `-mvc 0` 与它们不同：**0 表示一个视图都不保留**（报告为空），不是「不限」；要「尽量多」给大值（如 `-mvc 200`）。
@@ -150,7 +162,7 @@ ContextSwitchStatisticParser Output:
         Core <1>: Active:<0m1.252845s>, Share:<12.53%>, Count:<1154>
 ```
 
-- chain 只接受 `%`（可以是由 `%` 组成的链）且被忽略；`Time`/`ITime` 都只用来标记时间窗；没有时间条件时用全部 ContextSwitch 事件的范围。
+- chain 只接受 `%`（单个元素）且被忽略；`Time` 只用来标记时间窗，`[]` 与 `()` 在这里都只描述窗口；没有时间条件时用全部 ContextSwitch 事件的范围。
 - `Thread` 匹配完整线程名；没有 `Thread` 条件时统计所有线程。**只有 `GetThreadInfo` 能取到名字、且名字匹配 `Thread` 条件的线程才会被统计**；取不到名字或名字不匹配的线程事件直接跳过。
 - `Core Share` 是整体数据：把**所有被统计线程**在同一个 core 上的 Active 相加，再除以时间窗总时长；core 列表在 Thread 过滤前从所有事件收集，因此即使某个 core 上没有命中线程也会列出（Active 为 0）。
 - 线程内的每 core 行给出该线程在该 core 的 `Active` 与 `Share = Active / Time Window`；`Count` 是贡献到窗口的事件数（裁剪后仍算一次）。
@@ -208,7 +220,7 @@ tag 行形如 `Tag <id>: <全名>, Name:<最后一段>, Parent:<id:名>, Tag Set
 
 ### `-bm` Bookmark 事件
 
-Query 只接受 **恰好一层 Chain** 与 `Time`/`ITime`；Chain 正则对**解码后的 bookmark 文本**完整匹配，`%` 匹配全部；`Time` 与 `ITime` 等价，事件时间点落在任一时间片内（含端点）才保留，无时间条件时全部保留。只打印事件，不打印 spec、`Id` 和 `CallStack`。
+Query 只接受 **恰好一层 Chain** 与 `Time`；Chain 正则对**解码后的 bookmark 文本**完整匹配，`%` 匹配全部；`[]` 与 `()` 对一个时间点等价，事件时间点落在任一范围内（含端点）才保留，无时间条件时全部保留。只打印事件，不打印 spec、`Id` 和 `CallStack`。
 
 ```
 BookMarksParser Output:
@@ -217,7 +229,7 @@ BookMarksParser Output:
     [1] Time:<7m26.368686s>, Text:<LoadingScreen/Show>
 ```
 
-示例：`-bm "%"`、`-bm "(^LoadMap.*^)"`、`-bm "%&Time=[7m26s,7m27s]"`。Chain 多于一层、或带 Thread/Tracker 条件会被拒绝。
+示例：`-bm "%"`、`-bm "(^LoadMap.*^)"`、`-bm "%&Time=[7m26s,7m27s]"`。主 Chain 多于一层、或带 Thread/Tracker/P/C 条件会被拒绝。
 
 ## 典型命令
 
@@ -228,13 +240,13 @@ $t   = "<trace 路径>"
 & $exe -f $t -mrf 30 -metc 15 -o ".\out\frames.txt"            # 1 帧率总览
 & $exe -f $t -mrf 200 -o ".\out\frames_top200.txt"              # 2 保留最长 200 帧的详细数据
 & $exe -f $t -r ".*Tick.*" -mlc 20                             # 3 找事件定义位置
-& $exe -f $t -es "[^UWorld::Tick^]" -tx 5                      # 4 统计耗时
-& $exe -f $t -ex "(^FEngineLoop::Tick^)->[^.*^]" -xt 20          # 4b Exclude 排行
-& $exe -f $t -es "[^UWorld::Tick^]&Time=[0s,10s]&Thread=(^.*GameThread.*^)"
-& $exe -f $t -es "[^UWorld::Tick^]" -csv ".\out\stat.csv"      # 5 导出 CSV
-& $exe -f $t -ed "[^UWorld::Tick^]" -mvc 5 -mnc 200 -md 20     # 6 调用树
-& $exe -f $t -ef "[^UWorld::Tick^]"                            # 7 火焰图
-& $exe -f $t -ef "[^UWorld::Tick^]" -fs ".\out\tick.folded"    # 8 折叠栈
+& $exe -f $t -es "(^UWorld::Tick^)" -tx 5                      # 4 统计耗时
+& $exe -f $t -ex "(^FEngineLoop::Tick^)" -xt 20                 # 4b Exclude 排行
+& $exe -f $t -es "(^UWorld::Tick^)&Time=[0s,10s]&Thread=(^.*GameThread.*^)"
+& $exe -f $t -es "(^UWorld::Tick^)" -csv ".\out\stat.csv"       # 5 导出 CSV
+& $exe -f $t -ed "(^UWorld::Tick^)" -mvc 5 -mnc 200 -md 20      # 6 命中事件及子树
+& $exe -f $t -ef "(^UWorld::Tick^)"                            # 7 火焰图
+& $exe -f $t -ef "(^UWorld::Tick^)" -fs ".\out\tick.folded"     # 8 折叠栈
 & $exe -f $t -ts ".*"                                          # 9 线程清单
 & $exe -f $t -ms "%" -msr mean -mst 20                         # 10 内存最大的 tag
 & $exe -f $t -ms "(^Mass^)&Tracker=(^Default^)"                # 11 指定 tracker
@@ -248,6 +260,8 @@ $t   = "<trace 路径>"
 & $exe -f $t -cs "%&Time=[7m20s,7m30s]&Thread=(^.*GameThread.*^)"  # 17 指定时间窗与线程
 ```
 
+P/C 示例：`-es "(^FEngineLoop::Tick^)&C:(^UWorld::Tick^)"` 只统计内部含 `UWorld::Tick` 的帧循环；`-es "%(^UObject::Serialize^)"` 把所有序列化调用合并成一个统计。
+
 ## 选项限制（违反会被拒绝并退出，不会静默忽略）
 
 | 组合 | 规则 |
@@ -257,12 +271,12 @@ $t   = "<trace 路径>"
 | `-fs` | 只能配 `-ef`；不能与 `-o`/`-a` 同时用 |
 | `-mt` / `-mtt` | 二者互斥 |
 | `-a` / `-o` | 二者互斥 |
-| query 条件 | `-es`/`-ed`/`-ef` 拒绝 `Tracker`，`-cs` 只接受 `%` chain + Time/ITime + Thread，`-ms`/`-mv` 拒绝 `Thread`；条件顺序固定 Time → Thread → Tracker |
+| query 条件 | `-es`/`-ex`/`-ed`/`-ef` 接受 Time/Thread/P/C；`-ms`/`-mv` 接受 Time/Tracker/P/C；`-cs` 只接受 `%` + Time + Thread；`-bm` 只接受单元素 + Time；条件顺序任意，每个条件最多一次 |
 
 ## 注意事项
 
 - **先便宜的再贵的**（本 trace，622 MB / 778 帧）：`-ms`/`-mv`/`-mt`/`-mtt` **7–10 s**（只读 LLM channel），`-r`/`-ts` **~8 s**，`-es`/`-ed`/`-ef` **8–16 s**，默认模式 **30–90 s**（耗时主要来自完整读取 trace；`-mrf` 只影响保留多少帧的详细数据，不影响总帧数/帧率统计）。
 - 多个 `-es` 合并到一次运行，比跑多次快得多。
-- 慢帧定位：`-mrf` 拿到 `TR:[b,e]`，再用 `-ed "[^FEngineLoop::Tick^]&ITime=[b,e]"` 取单帧（时间戳建议加 0.1ms 余量）。
+- 慢帧定位：`-mrf` 拿到 `TR:[b,e]`，再用 `-ed "(^FEngineLoop::Tick^)&Time=[b,e]"` 取单帧（时间戳建议加 0.1ms 余量）。
 - 事件名必须猜对：`-r ".*"` 可列出所有事件；query 匹配为空多半是名字不对。
 - **录制首尾帧**：保存 trace 本身会影响前 4 帧和后 4 帧的耗时；它们若出现在 Top 列表里，会在帧下面标注 `Frame <当前>/<总数>` 和 `Recording Begin/End Phase`，数据可能有误差、仅供参考；总帧数/帧率仍覆盖全部帧。

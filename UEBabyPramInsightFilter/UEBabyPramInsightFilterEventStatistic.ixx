@@ -21,11 +21,11 @@ export namespace UEBabyPram::InsightFilter
 {
 	// Collect the timing of the events which the event queries match.
 	//
-	// Every query is a call chain (see EventQuery and GetFilterEbnf()), and the chain elements which are
-	// marked as statistic ([^Regex^]) are the events whose timing is collected: an occurrence of such an
-	// element is counted when the whole chain is completed with it, which means that the preceding
-	// elements of the chain are its ancestors and the following ones are its descendants, in the order
-	// of the call (see EventQueryMapping).
+	// Every query carries one chain element (see EventQuery and GetFilterEbnf()), and the element is the event
+	// whose timing is collected: every event which the element matches is counted, and the matching is recursive,
+	// so an event which is nested inside another matched event is counted too. A child whose event id is the same
+	// as the id of its parent is not counted, but its own children are still searched. The P and the C condition
+	// of the query only select the matches, the events which complete them are never counted.
 	//
 	// During the analysis every event id of every chain element is accumulated into its own record, which keeps no name,
 	// and the records are aggregated into the statistics of the names in AllAnalyzeDone(): every query keeps its own
@@ -34,8 +34,9 @@ export namespace UEBabyPram::InsightFilter
 	// is not reported.
 	//
 	// The matches of one query inside one stack tree are collapsed before they are counted: two matches of the same
-	// event whose time ranges overlap are the same call seen from two chain elements, so only the longest of them is
-	// counted and the shorter ones are ignored. The matches of two queries are never compared.
+	// event whose time ranges overlap are the same call, so only the longest of them is counted and the shorter ones
+	// are ignored, which is what keeps a recursive call of the same event from being counted twice. The matches of
+	// two queries are never compared.
 	//
 	// Every counted occurrence is accumulated into the record of its event id:
 	//   - the occurrence count, the total duration and the total exclude time (the duration without
@@ -50,7 +51,7 @@ export namespace UEBabyPram::InsightFilter
 		struct Config
 		{
 			// The queries of the analysis, every one of them is built from its text by ParseEventQuery,
-			// ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)->[^Update^]")). The command line
+			// ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)")). The command line
 			// collects them from the -es arguments, and it reports the error of a query which is not
 			// acceptable, so the parser only receives the queries which are ready to be analyzed.
 			// Every query keeps its own statistics, and the same event name is counted independently by
@@ -236,7 +237,7 @@ export namespace UEBabyPram::InsightFilter
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Thread;
+			return QueryConditionFlag::Time | QueryConditionFlag::Thread | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;

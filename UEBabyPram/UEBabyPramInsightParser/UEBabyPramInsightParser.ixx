@@ -429,6 +429,10 @@ export namespace UEBabyPram::InsightParser
 		ThreadSystemID system_thread_id;
 		std::span<ThreadCPUEvent const> view;
 		std::optional<std::size_t> frame_count;
+		// The largest depth of the events of the tree: the root carries 0, and the deepest event carries the count
+		// of the levels which the tree has minus one. The parser fills it when the tree is completed, and the views
+		// which are copied from a tree carry it as well. It is 0 for a view which was not built from a tree.
+		std::size_t max_depth = 0;
 
 		struct FindResult
 		{
@@ -474,6 +478,23 @@ export namespace UEBabyPram::InsightParser
 
 		EventView FindChildEvent(std::span<EventID const> event_id_span, EventView parent_event = {}) const;
 		EventView FindParentEvent(std::span<EventID const> event_id_span, EventView child_event) const;
+
+		// The visitor of ForEachEvent(): the matched event, and the number of FindResult entries which remain valid
+		// in the stack after the event was popped, i.e. the depth of the event and the number of its ancestors.
+		// Returning false stops the walk.
+		using EventVisitor = Potato::TMP::FunctionRef<bool(EventView const&, std::size_t)>;
+
+		// Walk the whole call tree once and visit every event whose id is in event_ids, or every event when
+		// event_ids is empty. The begin of an event is pushed into stack at its depth, and the end marker of the
+		// event pops it and builds its EventView. The visitor is called with that view and the number of stack
+		// entries which remain valid after the pop, so the ancestors of the event are stack[0..depth). The stack
+		// has to carry at least max_depth + 1 entries. The walk stops when the visitor returns false, and the
+		// number of matched events is returned, including the event which stopped the walk. A view without a
+		// visitor matches no event.
+		std::size_t ForEachEvent(
+			std::span<EventID const> event_ids,
+			std::span<FindResult> stack,
+			EventVisitor visitor) const;
 
 		struct ExcludeTimeStatis
 		{
@@ -654,6 +675,9 @@ export namespace UEBabyPram::InsightParser
 		ThreadSystemID thread_system_id;
 		std::optional<std::size_t> frame_id;
 		std::size_t depth = 0;
+		// The largest depth which an event of the tree which is being built has carried, it is reset when the tree is
+		// completed and handed to the ThreadCPUEventView.
+		std::size_t max_depth = 0;
 		std::vector<ThreadCPUEvent> stacks;
 		DurationSec last_time = DurationSec::zero();
 		ParserInterface& reference;

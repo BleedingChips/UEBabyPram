@@ -22,16 +22,15 @@ export namespace UEBabyPram::InsightFilter
 	// Keep a copy of the stack trees which the event query matches, and report the copies when the
 	// whole trace is analyzed.
 	//
-	// The query is the same call chain which EventStatisticParser counts (see EventQuery and
-	// GetFilterEbnf()): a stack tree is kept when one of its events completes the chain, the thread
-	// condition and the time ranges of the query are matched as well, so a stack tree which the query
-	// does not count is not kept.
+	// The query is the same single-element query which EventStatisticParser counts (see EventQuery and
+	// GetFilterEbnf()): a stack tree is kept when one of its events matches the chain element and carries the
+	// P and the C chain, the thread condition and the time ranges of the query are matched as well, so a stack
+	// tree which the query does not match is not kept.
 	//
-	// The report of a kept stack tree depends on the query: a query which carries no element whose timing
-	// is collected ([^Regex^] or %[^Regex^]) only selects the trees, so the whole tree is reported. A query
-	// which captures reports every completion of the chain separately: the captured events are reported in
-	// the order of the call, the ancestors which the query did not capture are left out, and the whole
-	// subtree of the last captured event is reported under it.
+	// The report of a kept stack tree is built from the events which the query matched: every matched event is
+	// reported with its whole subtree, the ancestors which the query did not match are left out, and a match which
+	// is nested inside another match is already a part of the subtree of that outer match, so it is only reported
+	// once. The events which only complete the P or the C condition are never reported.
 	//
 	// One kept stack tree is one copy, and Config::max_view_count of the longest ones are kept: the trees are buffered
 	// and the buffer is only sorted when it carries more than that count plus half of it (capped at 200), then it is
@@ -43,7 +42,7 @@ export namespace UEBabyPram::InsightFilter
 		struct Config
 		{
 			// The query which the stack trees are kept by, it is built from its text by
-			// ParseEventQuery, ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)->[^Update^]")).
+			// ParseEventQuery, ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)&C:(^Update^)")).
 			// The command line reports the error of a query which is not acceptable, so the parser
 			// only receives a query which is ready to be analyzed.
 			EventQuery query;
@@ -80,6 +79,9 @@ export namespace UEBabyPram::InsightFilter
 			ThreadID thread_id;
 			ThreadSystemID system_thread_id;
 			std::optional<std::size_t> frame_count;
+			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the report
+			// builds over the copied events.
+			std::size_t max_depth = 0;
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
 			std::pmr::vector<ThreadCPUEvent> events;
 		};
@@ -107,7 +109,7 @@ export namespace UEBabyPram::InsightFilter
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Thread;
+			return QueryConditionFlag::Time | QueryConditionFlag::Thread | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;

@@ -30,19 +30,16 @@ export namespace UEBabyPram::InsightFilter
 	// which carry the values. The CPU event, the event spec, the context switch and the meta data routes are not required,
 	// so the parser reads no event of them.
 	//
-	// The query is the query of the event statistics, and three things are read differently because the memory data is
-	// shaped differently from the call stacks:
+	// The query is the query of the event statistics, and the memory data is shaped differently from the call stacks:
 	//   - The Thread condition selects the memory trackers: a snapshot is produced by one tracker, so the condition is
 	//     matched against the name of the tracker, and a query which carries no Thread condition selects every tracker.
-	//   - The call chain is matched against the parent chain of the memory tag: a tag is named by the segments of its
-	//     ancestors, ex: A/B/C, so every element of the chain is matched against one segment from the root, and the tags
-	//     which the query selects are the tag of the last element of the chain and every tag below it, ex: the chain
-	//     (^A^) -> (^B^) selects A/B, A/B/C, A/B/C/D and so on. The element which matches any event, %, matches any
-	//     segment, and a tag whose name carries fewer segments than the chain is never selected.
+	//   - The single chain element is matched against one segment of the tag name: a tag is named by the segments of
+	//     its ancestors, ex: A/B/C, and the tag is selected when any one of its segments is matched. The P condition
+	//     matches the segments above the matched one, the C condition matches the segments below it, and the chain of a
+	//     condition is matched against consecutive segments of the path.
 	//   - The time condition is applied to the time point of a snapshot instead of the time range of an occurrence: the
-	//     time of a snapshot is a single point, so Time selects the snapshots which are inside one of its slices or on the
-	//     boundary of one, and ITime selects the snapshots which are strictly inside one of its slices, which is a part of
-	//     the slices and may select no snapshot at all.
+	//     time of a snapshot is a single point, so both brackets select the snapshots which are inside one of the ranges
+	//     or on the boundary of one.
 	//
 	// The statistics of one memory tag are kept per tracker, and a tag which more than one query selects is still one
 	// statistic: the queries only decide which tags are selected, not how many rows they produce. Every unit is reported
@@ -159,7 +156,7 @@ export namespace UEBabyPram::InsightFilter
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Tracker;
+			return QueryConditionFlag::Time | QueryConditionFlag::Tracker | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;

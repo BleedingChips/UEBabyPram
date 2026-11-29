@@ -21,8 +21,7 @@ namespace UEBabyPram::InsightFilter
 		// Whether the element merges every event which it matches into one statistic.
 		bool IsMergedKind(EventQuery::ChainElement::Kind kind)
 		{
-			return kind == EventQuery::ChainElement::Kind::QueryAndStatisticMerged
-				|| kind == EventQuery::ChainElement::Kind::AnyAndStatisticMerged;
+			return kind == EventQuery::ChainElement::Kind::QueryAndStatisticMerged;
 		}
 
 		// The pattern of a matcher in wide characters, the report is printed in wide characters.
@@ -44,6 +43,11 @@ namespace UEBabyPram::InsightFilter
 			// The index of the chain element which reports the occurrence, it tells the kind of the statistic and the
 			// element of a merged statistic.
 			std::size_t node_index = 0;
+			// Whether the query merges every event which it matches into one statistic. The query system reports
+			// every nested match of such a query, and the outer one replaces the nested ones here.
+			bool is_merged = false;
+			// Whether an outer match of the same merged query has already replaced this occurrence.
+			bool removed = false;
 		};
 
 	}
@@ -171,46 +175,95 @@ namespace UEBabyPram::InsightFilter
 		// with the event which begins a frame is the time range of that frame.
 		game_frame_recoder.OnCPUStackTree(event_scope);
 
-		// The query system has already filtered the thread, the time and the whole call chain of every
+		// The query system has already filtered the thread, the time and the P and the C condition of every
 		// query, so every match which it visits is an occurrence which the query counts, and the
 		// statistics of the match only have to be accumulated.
 		//
-		// Two matches of one query may be the same call, though: an event may appear in more than one
-		// chain element, and the elements of a chain do not have to be the nearest descendants, so the
-		// same event can be reported by several elements with overlapping time ranges. The matches of one
-		// query are collected first, and the ones whose time ranges overlap are collapsed into the longest
-		// one, the shorter ones are the same call seen from another element. The matches of two queries
-		// are never compared, so the same event is still counted independently by both of them.
+		// A merged query reports every nested match as well, because the query system does not skip its subtree.
+		// The matches of one query are collected first, and the outer match replaces the nested ones; the walk
+		// reports the events when they end, so the nested matches of one query are the latest entries of that
+		// query in the buffer.
+		//
+		// Two matches of a non-merged query may be the same call, though: an event may be nested inside another
+		// event with the same id, so the same call can be reported more than once. A same-id event can only be
+		// nested inside the other one in a stack tree, so the outer index range is the one which is kept; the
+		// index range also detects the nesting when the time range of the inner call is empty. The matches of two
+		// queries are never compared, so the same event is still counted independently by both of them.
 		std::pmr::vector<MatchedOccurrence> occurrences(&resource);
+		// The indices of the occurrences of a non-merged query which carry one event id. Only the occurrences of
+		// the same id can be the same call, so this avoids a scan of every occurrence of the tree for every match.
+		std::pmr::map<std::pair<std::size_t, std::size_t>, std::pmr::vector<std::size_t>> occurrences_by_id(&resource);
 
 		query_mapping.ForEachMatchedEvent(event_scope, [&](EventQueryMapping::EventMatch const& match) {
 			EventID event_id = match.event_view.event_id;
 
-			for (std::size_t index = 0; index < occurrences.size();)
+			if (match.is_merged)
 			{
-				auto const& exist = occurrences[index];
-				if (
-					exist.query_index == match.query_index
-					&& exist.event_view.event_id == event_id
-					&& exist.event_view.time_range.IsOverlap(match.event_view.time_range)
-					)
+				for (std::size_t index = occurrences.size(); index > 0; --index)
 				{
-					// The longer range is the one which is counted, the shorter one is the same call and it
-					// is ignored. The occurrence which is kept is replaced when the new one is longer, and
-					// the new one is not counted at all when a longer one is already kept.
-					if (exist.event_view.time_range.Size() >= match.event_view.time_range.Size())
+					auto& exist = occurrences[index - 1];
+					if (exist.query_index != match.query_index || exist.removed)
+					{
+						continue;
+					}
+
+					if (match.event_view.index_range.IsContainsOrEqual(exist.event_view.index_range))
+					{
+						exist.removed = true;
+						continue;
+					}
+
+					// An outer match which is already kept makes this one redundant. The postorder walk does not
+					// produce it before the outer match, but the check keeps the buffer independent of the order.
+					if (exist.event_view.index_range.IsContainsOrEqual(match.event_view.index_range))
 					{
 						return;
 					}
 
-					occurrences.erase(occurrences.begin() + index);
+					break;
+				}
+
+				occurrences.push_back(MatchedOccurrence{
+					match.event_view,
+					match.query_index,
+					match.node_index,
+					true
+				});
+				return;
+			}
+
+			auto key = std::pair{ match.query_index, event_id.id };
+			auto& indices = occurrences_by_id[key];
+
+			for (std::size_t index = 0; index < indices.size();)
+			{
+				auto& exist = occurrences[indices[index]];
+				if (exist.removed)
+				{
+					indices.erase(indices.begin() + index);
+					continue;
+				}
+
+				if (exist.event_view.index_range.IsOverlap(match.event_view.index_range))
+				{
+					// A same-id event can only be nested inside the other one in a stack tree. The outer one is the
+					// call, the inner one is the recursive call which is already a part of it, and the index range
+					// also tells this for a call whose time range is empty.
+					if (exist.event_view.index_range.IsContainsOrEqual(match.event_view.index_range))
+					{
+						return;
+					}
+
+					exist.removed = true;
+					indices.erase(indices.begin() + index);
 					continue;
 				}
 
 				++index;
 			}
 
-			occurrences.push_back(MatchedOccurrence{ match.event_view, match.query_index, match.node_index });
+			indices.push_back(occurrences.size());
+			occurrences.push_back(MatchedOccurrence{ match.event_view, match.query_index, match.node_index, false });
 		});
 
 		// The occurrences which are left are the calls which have to be counted, the exclude time of an
@@ -219,6 +272,11 @@ namespace UEBabyPram::InsightFilter
 		// and the record keeps no name: the name is resolved when the records are aggregated in AllAnalyzeDone().
 		for (auto const& occurrence : occurrences)
 		{
+			if (occurrence.removed)
+			{
+				continue;
+			}
+
 			DurationSec exclude_time = DurationSec::zero();
 			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence.event_view); exclude_statistic)
 			{
@@ -856,11 +914,10 @@ namespace UEBabyPram::InsightFilter
 	std::wstring EventStatisticParser::FormatQueryText(std::size_t query_index) const
 	{
 		// The query is written back from the regular expressions of its elements, with the same delimiters which the
-		// grammar of the query accepts, so the text can be used as an input query again: '(^Re^)' for a query only
-		// element, '[^Re^]' for an element which collects its timing, '%[^Re^]' for an element which merges the timing
-		// of every event which it matches, '%' for the element which matches any event, '%%' for the element which
-		// matches any event and collects its timing, and '%[^.*^]' for the element which matches any event and merges
-		// the timing of all of them.
+		// grammar of the query accepts, so the text can be used as an input query again: '(^Re^)' for the element
+		// which counts every event by its name, '%(^Re^)' for the element which merges the timing of every event
+		// which it matches, '%' for the element which counts every event, and '%%' for the element which merges the
+		// timing of every event.
 		auto queries = query_mapping.GetQueries();
 		if (query_index >= queries.size())
 		{
@@ -870,77 +927,64 @@ namespace UEBabyPram::InsightFilter
 		auto const& query = queries[query_index];
 
 		std::wstring text;
-		for (std::size_t node_index = 0; node_index < query.nodes.size(); ++node_index)
+
+		auto append_element = [&text](EventQueryMapping::ChainNode const& node)
 		{
-			auto const& node = query.nodes[node_index];
-			if (node_index != 0)
+			bool is_merged = IsMergedKind(node.kind);
+			if (!node.matcher)
 			{
-				text += L" -> ";
+				// The element matches every event and carries no regular expression.
+				text += is_merged ? L"%%" : L"%";
+				return;
 			}
 
-			switch (node.kind)
+			if (is_merged)
 			{
-			case EventQuery::ChainElement::Kind::Any:
-				// The element matches any event, it carries no regular expression.
+				// The merged element is written with the '%' in front of the parenthesized regular expression.
 				text += L"%";
-				break;
-			case EventQuery::ChainElement::Kind::AnyAndStatics:
-				// The element matches any event and collects its timing, it carries no regular expression.
-				text += L"%%";
-				break;
-			case EventQuery::ChainElement::Kind::AnyAndStatisticMerged:
-				// The element matches any event and merges the timing of all of them, it carries no regular expression.
-				text += L"%[^.*^]";
-				break;
-			case EventQuery::ChainElement::Kind::QueryOnly:
-				text += L"(";
-				break;
-			case EventQuery::ChainElement::Kind::QueryAndStatistic:
-				text += L"[";
-				break;
-			case EventQuery::ChainElement::Kind::QueryAndStatisticMerged:
-				text += L"%[";
-				break;
 			}
 
-			if (node.matcher)
-			{
-				// The regular expression is written back with the '^' which the grammar of the query surrounds it
-				// with, and the element is closed with the delimiter which its kind opened.
-				text += L"^";
-				text += EncodePattern(*node.matcher);
-				text += L"^";
-			}
+			text += L"(^";
+			text += EncodePattern(*node.matcher);
+			text += L"^)";
+		};
 
-			switch (node.kind)
-			{
-			case EventQuery::ChainElement::Kind::Any:
-			case EventQuery::ChainElement::Kind::AnyAndStatics:
-			case EventQuery::ChainElement::Kind::AnyAndStatisticMerged:
-				break;
-			case EventQuery::ChainElement::Kind::QueryOnly:
-				text += L")";
-				break;
-			default:
-				text += L"]";
-				break;
-			}
-		}
-
-		// The conditions are written in the order which the grammar accepts them, the time condition first, so the printed
-		// query is accepted as an input query again. The keyword of the time condition is the one which the query carries,
-		// and the slices are written one after another without a separator, which is the way the grammar merges them.
-		if (query.time_condition != EventQuery::TimeConditionKind::None)
+		auto append_chain = [&text, &append_element](std::pmr::vector<EventQueryMapping::ChainNode> const& nodes)
 		{
-			text += L" & ";
-			text += query.time_condition == EventQuery::TimeConditionKind::Contained ? L"ITime=" : L"Time=";
-			for (auto const& range : query.time_ranges)
+			for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index)
 			{
-				text += std::format(
-					L"[{}, {}]",
-					DisplayTimePoint{ range.Begin() },
-					DisplayTimePoint{ range.End() }
-				);
+				if (node_index != 0)
+				{
+					text += L" -> ";
+				}
+				append_element(nodes[node_index]);
+			}
+		};
+
+		append_chain(query.nodes);
+
+		// The conditions may be written in any order, the order below is the one which the report uses.
+		if (!query.time_ranges.empty())
+		{
+			text += L" & Time=";
+			for (auto const& slice : query.time_ranges)
+			{
+				bool is_contained = slice.kind == EventQuery::TimeRangeKind::Contained;
+				if (is_contained)
+				{
+					text += std::format(
+						L"[{}, {}]",
+						DisplayTimePoint{ slice.range.Begin() },
+						DisplayTimePoint{ slice.range.End() }
+					);
+				}
+				else {
+					text += std::format(
+						L"({}, {})",
+						DisplayTimePoint{ slice.range.Begin() },
+						DisplayTimePoint{ slice.range.End() }
+					);
+				}
 			}
 		}
 
@@ -951,7 +995,17 @@ namespace UEBabyPram::InsightFilter
 			text += L"^)";
 		}
 
+		if (!query.parent_nodes.empty())
+		{
+			text += L" & P:";
+			append_chain(query.parent_nodes);
+		}
 
+		if (!query.child_nodes.empty())
+		{
+			text += L" & C:";
+			append_chain(query.child_nodes);
+		}
 
 		return text;
 	}

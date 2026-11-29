@@ -15,6 +15,7 @@ namespace UEBabyPram::InsightParser
 	void ParserThreadTimeLine::AppendBeginEvent(double start_time, std::uint32_t event_id)
 	{
 		auto start_time_duration = DurationSec{ start_time };
+		max_depth = std::max(max_depth, depth);
 		stacks.emplace_back(
 			EventID{ event_id },
 			start_time_duration,
@@ -47,10 +48,13 @@ namespace UEBabyPram::InsightParser
 			reference.OnCPUStackTree(ThreadCPUEventView{
 				thread_id,
 				thread_system_id,
-				std::span(stacks.data(), stacks.size())
+				std::span(stacks.data(), stacks.size()),
+				std::nullopt,
+				max_depth
 				});
 			stacks.clear();
 			last_time = DurationSec::zero();
+			max_depth = 0;
 		}
 	}
 
@@ -651,6 +655,73 @@ namespace UEBabyPram::InsightParser
 			} while (iterator > 0);
 		}
 		return {};
+	}
+
+	std::size_t ThreadCPUEventView::ForEachEvent(
+		std::span<EventID const> event_ids,
+		std::span<FindResult> stack,
+		EventVisitor visitor) const
+	{
+		if (!visitor || stack.size() <= max_depth)
+		{
+			return 0;
+		}
+
+		std::size_t matched_count = 0;
+		// The number of entries of the stack which belong to the path of the current entry: the begin of an event
+		// raises it to the depth of the event plus one, the end marker lowers it to the depth of the event.
+		std::size_t valid_size = 0;
+		for (std::size_t index = 0; index < view.size(); ++index)
+		{
+			auto const& entry = view[index];
+			if (entry.event_id)
+			{
+				// The begin of an event: its FindResult is the entry of its depth, and the entries above it are
+				// stale until a later event of the same depth overwrites them.
+				assert(entry.depth < stack.size());
+				if (entry.depth >= stack.size())
+				{
+					break;
+				}
+				stack[entry.depth] = FindResult{ entry.event_id, index, entry.depth, entry.time };
+				valid_size = entry.depth + 1;
+				continue;
+			}
+
+			// The end marker of the event at the same depth: the begin of that event is still in the stack, and the
+			// entries above it are the ancestors which remain valid after the pop.
+			std::size_t depth = entry.depth;
+			if (depth >= valid_size)
+			{
+				continue;
+			}
+
+			FindResult const begin = stack[depth];
+			valid_size = depth;
+
+			if (
+				!event_ids.empty()
+				&& std::find(event_ids.begin(), event_ids.end(), begin.event_id) == event_ids.end()
+				)
+			{
+				continue;
+			}
+
+			++matched_count;
+			EventView event_view{
+				begin.event_id,
+				{ begin.index_offset, index + 1 },
+				{ begin.time_point, entry.time },
+				depth
+			};
+
+			if (!visitor(event_view, valid_size))
+			{
+				break;
+			}
+		}
+
+		return matched_count;
 	}
 
 	auto ThreadCPUEventView::GetExcludeTime(EventView view) const -> std::optional<ExcludeTimeStatis>

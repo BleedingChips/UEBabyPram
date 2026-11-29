@@ -68,6 +68,9 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t frame_index = 0;
 			DurationSec duration = DurationSec::zero();
 			Potato::Misc::IndexSpan<DurationSec> time_range;
+			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the analysis of
+			// the frame builds over the copied events.
+			std::size_t max_depth = 0;
 			// The listener which collects the context switch blocks of the frame, it is created with the time range of the
 			// frame, so the frame reads the time which the game thread spent out of the CPU inside the frame.
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;

@@ -142,6 +142,7 @@ namespace UEBabyPram::InsightFilter
 				record.frame_index = total_count;
 				record.duration = duration;
 				record.time_range = current_time_range;
+				record.max_depth = event_scope.max_depth;
 				record.context_switch_listener = listener;
 				record.events.insert(record.events.end(), event_scope.view.begin(), event_scope.view.end());
 
@@ -247,7 +248,8 @@ namespace UEBabyPram::InsightFilter
 				game_thread_id,
 				game_thread_system_id,
 				std::span(event_records.begin()->events),
-				std::nullopt
+				std::nullopt,
+				event_records.begin()->max_depth
 			};
 
 			StatisRecord(view, longest_frame_records, 0);
@@ -274,7 +276,8 @@ namespace UEBabyPram::InsightFilter
 					game_thread_id,
 					game_thread_system_id,
 					std::span(event_records[index].events),
-					std::nullopt
+					std::nullopt,
+					event_records[index].max_depth
 				};
 				StatisRecord(view, temp_cross_frame_record, index);
 				if (longest_frame_records_in_top.size() == 0)

@@ -26,25 +26,24 @@ export namespace UEBabyPram::InsightFilter
 	// trees. The children of a node are the calls which were made inside it, so their sum may be larger
 	// than the node itself, which is the inclusive time of the call, the same as a flame graph.
 	//
-	// The query is the same call chain which EventDetailParser (see EventQuery and GetFilterEbnf()):
-	// a stack tree is aggregated when one of its events completes the chain, the thread condition and
-	// the time ranges of the query are matched as well.
+	// The query is the same single-element query which EventDetailParser reads (see EventQuery and
+	// GetFilterEbnf()): a stack tree is aggregated when one of its events matches the chain element and carries
+	// the P and the C chain, the thread condition and the time ranges of the query are matched as well.
 	//
-	// The time ranges of the query only decide which stack trees are aggregated, not which events of an
-	// aggregated tree are counted: a stack tree which overlaps one of the ranges is aggregated whole,
-	// every event which it carries is counted, and the time of an event is never cut to the ranges.
+	// The time ranges only decide which stack trees are aggregated, not which events of an aggregated tree are
+	// counted: the report is the union of the subtrees of the matches, and the time of an event is never cut to
+	// the ranges.
 	//
-	// The query also decides which events of a kept stack tree are aggregated: a query which carries an
-	// element whose timing is collected ([^Regex^] or %[^Regex^]) aggregates only the events which such
-	// an element captured and the whole subtree of the last captured event of every completion, so the
-	// flame graph is the breakdown of the captured call path instead of the whole stack tree. A query
-	// which captures nothing only selects the stack trees, and the whole tree is aggregated and printed.
+	// The query also decides which events of a kept stack tree are aggregated: every event which the chain element
+	// matched is aggregated with its whole subtree, and a match which is nested inside another match is already a
+	// part of the subtree of that outer match, so the flame graph is the breakdown of the matched subtrees instead
+	// of the whole stack tree. The events which only complete the P or the C condition are never aggregated.
 	struct EventFlameGraphParser : public Parser
 	{
 		struct Config
 		{
 			// The query which the stack trees are selected by, it is built from its text by
-			// ParseEventQuery, ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)->[^Update^]")).
+			// ParseEventQuery, ex: std::get<EventQuery>(ParseEventQuery(u8"(^Tick^)&C:(^Update^)")).
 			// The command line reports the error of a query which is not acceptable, so the parser
 			// only receives a query which is ready to be analyzed.
 			EventQuery query;
@@ -84,7 +83,7 @@ export namespace UEBabyPram::InsightFilter
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Thread;
+			return QueryConditionFlag::Time | QueryConditionFlag::Thread | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
@@ -114,17 +113,17 @@ export namespace UEBabyPram::InsightFilter
 				: events(resource) {}
 
 			DurationSec duration = DurationSec::zero();
-			// The index of the query which keeps the stack tree.
-			std::size_t query_index = 0;
 			ThreadID thread_id;
 			ThreadSystemID system_thread_id;
 			std::optional<std::size_t> frame_count;
+			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the
+			// aggregation builds over the copied events.
+			std::size_t max_depth = 0;
 			std::pmr::vector<ThreadCPUEvent> events;
 		};
 
-		// Aggregate one kept stack tree into the flame graph, the query which keeps it is recorded with the call
-		// paths which the tree creates.
-		void AggregateStackTree(ThreadCPUEventView event_scope, std::size_t query_index);
+		// Aggregate one kept stack tree into the flame graph.
+		void AggregateStackTree(ThreadCPUEventView event_scope);
 		// Write the flame graph into the folded stack file of Config::folded_stack_path instead of the text report:
 		// every line is one call path and the time which the path took on its own, the format of the folded stacks.
 		bool WriteFoldedStack() const;

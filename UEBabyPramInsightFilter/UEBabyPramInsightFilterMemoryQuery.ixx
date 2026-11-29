@@ -22,15 +22,14 @@ export namespace UEBabyPram::InsightFilter
 	//     matched against the whole name of the tracker, and a query which carries no Tracker condition selects every
 	//     tracker. The Thread condition is a condition of the call stacks, so a memory query which carries it is rejected by
 	//     the command line instead of being accepted with a condition which does nothing.
-	//   - The call chain names one memory tag by its parent chain: a tag is named by the segments of its ancestors, ex:
-	//     A/B/C, so every element of the chain is matched against one segment from the root, and a tag is selected only when
-	//     the chain covers its whole name, ex: the chain (^A^) -> (^B^) selects A/B and nothing below it. The element which
-	//     matches any event, % , matches any segment, so a chain which carries % at its end walks one level deeper, and a
-	//     tag whose name carries a different count of segments than the chain is never selected.
+	//   - The single element of the chain matches one segment of a tag name: a tag is named by the segments of its
+	//     ancestors, ex: A/B/C, and the tag is selected when any one of its segments is matched. The P condition matches
+	//     the segments which are above the matched one, and the C condition matches the segments which are below it, so
+	//     the chain of a condition is matched against consecutive segments of the path.
 	//   - The time condition is applied to the time point of a snapshot instead of the time range of an occurrence: the time
-	//     of a snapshot is a single point, so the condition selects the snapshots which are inside one of its slices or on
-	//     the boundary of one. Time and ITime are one condition, both select the snapshots which equal or are contained by
-	//     a slice.
+	//     of a snapshot is a single point, so the condition selects the snapshots which are inside one of its ranges or on
+	//     the boundary of one. Both brackets are the same for a point, because a point is contained by a range exactly
+	//     when it overlaps it.
 
 	// Whether the tracker of a snapshot is selected by the query.
 	bool IsMemoryTrackerMatched(EventQuery const& query, std::u8string_view tracker_name);

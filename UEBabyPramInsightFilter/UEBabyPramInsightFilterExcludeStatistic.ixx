@@ -74,7 +74,7 @@ export namespace UEBabyPram::InsightFilter
 		// The conditions which the query may carry, which are the same as the ones of -es.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
 		{
-			return QueryConditionFlag::Time | QueryConditionFlag::Thread;
+			return QueryConditionFlag::Time | QueryConditionFlag::Thread | QueryConditionFlag::Parent | QueryConditionFlag::Child;
 		}
 
 		std::span<EventStatistic const> GetEventStatistics() const { return event_statistics; }

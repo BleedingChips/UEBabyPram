@@ -117,15 +117,14 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		// The query system has already filtered the thread and the time of the query, and it tells whether the whole
-		// call chain of the query is completed inside the tree, which is what the tree is kept by. The chain may carry
-		// no statistic element, so the answer does not depend on the matches, and the chain only has to be completed
-		// once: the judge stops at the first completion instead of enumerating every match of the tree.
+		// The query system has already filtered the thread and the time of the query, and it tells whether the chain
+		// element of the query matches an event of the tree whose P and C conditions are satisfied, which is what the
+		// tree is kept by. The judge stops at the first match instead of enumerating every match of the tree.
 		//
-		// The report of this parser is the whole tree, so the tree itself is the event which the time conditions are
-		// applied to: the tree is kept when one of the slices of the Time condition overlaps it, and, when the query
-		// carries the ITime condition, only when one of the slices of that condition contains the whole tree, which is
-		// the same condition as the one the collected occurrences are selected by.
+		// The report of this parser is a whole tree, so the tree itself is the event which the time condition is
+		// applied to: a [begin, end] range keeps the tree only when it contains the whole tree, while a (begin, end)
+		// range keeps the trees which it overlaps, which is the same condition as the one the collected occurrences
+		// are selected by.
 		auto matched_query = query_mapping.FindMatchedQuery(event_scope);
 		if (!matched_query)
 		{
@@ -163,6 +162,7 @@ namespace UEBabyPram::InsightFilter
 		stored_view.thread_id = event_scope.thread_id;
 		stored_view.system_thread_id = event_scope.system_thread_id;
 		stored_view.frame_count = event_scope.frame_count;
+		stored_view.max_depth = event_scope.max_depth;
 
 		// The listener collects the context switch events of the time range of the stack tree, the
 		// blocks which are already completed are given to it as well, so the time which the thread
@@ -235,13 +235,6 @@ namespace UEBabyPram::InsightFilter
 		// A time which is smaller than one nanosecond is treated as zero.
 		constexpr double context_switch_epsilon = 1.0e-9;
 
-		auto const queries = query_mapping.GetQueries();
-
-		// A query which carries an element whose timing is collected reports only the events which that
-		// element captured and the subtree of the last captured event; a query which collects nothing
-		// only selects the stack trees, so the whole tree of every kept stack tree is reported.
-		bool has_capture = !queries.empty() && query_mapping.HasCapture(0);
-
 		for (std::size_t view_index = 0; view_index < stored_views.size(); ++view_index)
 		{
 			auto const& stored_view = stored_views[view_index];
@@ -279,7 +272,8 @@ namespace UEBabyPram::InsightFilter
 				stored_view.thread_id,
 				stored_view.system_thread_id,
 				std::span<ThreadCPUEvent const>{ stored_view.events },
-				stored_view.frame_count
+				stored_view.frame_count,
+				stored_view.max_depth
 			};
 
 			auto context_switch_provider = [&stored_view](Potato::Misc::IndexSpan<DurationSec> range) {
@@ -435,46 +429,47 @@ namespace UEBabyPram::InsightFilter
 				}
 			};
 
-			if (!has_capture)
-			{
-				// The query only selects the stack trees, so the whole tree of the view is reported.
-				std::vector<ThreadCPUEventView::EventView> reported_events;
-				std::size_t offset = 0;
-				while (true)
-				{
-					auto current = event_scope.FindNextEvent({}, offset);
-					if (!current)
-					{
-						break;
-					}
-
-					reported_events.push_back(current);
-					offset = current.index_range.Begin() + 1;
-				}
-
-				print_event_tree(reported_events);
-				continue;
-			}
-
-			// Every completion of the call chain is one report: the events which the elements whose timing
-			// is collected matched are reported in the order of the call, and the whole subtree of the last
-			// one of them is reported under it. The events which the query did not capture (the query
-			// elements of the chain and the ancestors of the first captured event) are left out.
+			// Every match of the chain element is one report: the matched event is reported with its whole subtree,
+			// and a match which is nested inside another match is already a part of the subtree of that outer match,
+			// so it is skipped below. The ancestors of the matched event are left out.
 			struct CapturedGroup
 			{
 				std::vector<ThreadCPUEventView::EventView> captured;
 			};
 
 			std::vector<CapturedGroup> groups;
-			query_mapping.ForEachMatchedCapture(event_scope, [&groups](std::span<EventQueryMapping::CaptureMatch const> matches)
+
+			// The mapping reports the matches when they end, so the matches are collected and sorted by their
+			// beginning to get the call order back. A match which begins before the end of the last reported subtree
+			// is nested inside it and is already a part of that report; only the outermost matches are kept, which is
+			// what keeps a broad element like '%' from creating one group per event.
+			std::vector<ThreadCPUEventView::EventView> matches;
+			query_mapping.ForEachMatchedEvent(event_scope, [&matches](EventQueryMapping::EventMatch const& match)
 			{
-				auto& group = groups.emplace_back();
-				group.captured.reserve(matches.size());
-				for (auto const& match : matches)
-				{
-					group.captured.push_back(match.event_view);
-				}
+				matches.push_back(match.event_view);
 			});
+
+			std::sort(
+				matches.begin(),
+				matches.end(),
+				[](ThreadCPUEventView::EventView const& left, ThreadCPUEventView::EventView const& right)
+				{
+					return left.index_range.Begin() < right.index_range.Begin();
+				}
+			);
+
+			std::size_t claimed_end = 0;
+			for (auto const& view : matches)
+			{
+				if (view.index_range.Begin() < claimed_end)
+				{
+					continue;
+				}
+				claimed_end = view.index_range.End();
+
+				auto& group = groups.emplace_back();
+				group.captured.push_back(view);
+			}
 
 			for (std::size_t group_index = 0; group_index < groups.size(); ++group_index)
 			{

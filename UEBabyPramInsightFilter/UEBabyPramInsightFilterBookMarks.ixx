@@ -16,15 +16,15 @@ namespace UEBabyPram::InsightFilter
 export namespace UEBabyPram::InsightFilter
 {
 	// Report the bookmark events which the query selects. The query accepts one chain element, which is matched
-	// against the decoded text of the event, and the Time or ITime condition, which selects the events whose time
-	// point is inside one of the slices; a query with no time condition selects every time. The spec of an event is
-	// only read to decode its text, the report does not print the specs, the ids or the call stacks.
+	// against the decoded text of the event, and the Time condition, which selects the events whose time point is
+	// inside one of the ranges; a query with no time condition selects every time. The spec of an event is only
+	// read to decode its text, the report does not print the specs, the ids or the call stacks.
 	struct BookMarksParser : public Parser
 	{
 		struct Config
 		{
 			// The query of the analysis, it is built by ParseEventQuery and checked by the command line, so the chain
-			// carries exactly one element and the only condition is Time or ITime.
+			// carries exactly one element and the only condition is Time.
 			EventQuery query;
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 		};
@@ -75,8 +75,8 @@ export namespace UEBabyPram::InsightFilter
 
 	protected:
 
-		// Whether the time point is selected by the time condition of the query. Both Time and ITime select the same
-		// point, and a query with no slice selects every time.
+		// Whether the time point is selected by the time condition of the query. Both brackets select the same
+		// point, and a query with no range selects every time.
 		bool IsTimeSelected(DurationSec time) const;
 
 		// Whether the decoded text is matched by the only chain element of the query. The element which matches any

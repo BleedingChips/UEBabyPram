@@ -179,10 +179,10 @@ namespace UEBabyPram::InsightFilter
 		// analyzed, so the events are copied and they are aggregated when the whole trace is analyzed.
 		auto& stored_view = stored_views.emplace_back(&resource);
 		stored_view.duration = duration;
-		stored_view.query_index = query_index;
 		stored_view.thread_id = event_scope.thread_id;
 		stored_view.system_thread_id = event_scope.system_thread_id;
 		stored_view.frame_count = event_scope.frame_count;
+		stored_view.max_depth = event_scope.max_depth;
 		stored_view.events.assign(event_scope.view.begin(), event_scope.view.end());
 
 		// The buffer is only sorted when it carries more than max_view_count plus the slack, so the sort is paid once
@@ -223,102 +223,101 @@ namespace UEBabyPram::InsightFilter
 				stored_view.thread_id,
 				stored_view.system_thread_id,
 				std::span<ThreadCPUEvent const>{ stored_view.events },
-				stored_view.frame_count
-			},
-			stored_view.query_index
-		);
+				stored_view.frame_count,
+				stored_view.max_depth
+			});
 		}
 	}
 
-	void EventFlameGraphParser::AggregateStackTree(ThreadCPUEventView event_scope, std::size_t query_index)
+	void EventFlameGraphParser::AggregateStackTree(ThreadCPUEventView event_scope)
 	{
-		// The events which the graph is built from, in the order of the call: the whole stack tree of a query
-		// which captures no event, or the events which the elements whose timing is collected captured and
-		// the whole subtree of the last captured event of every completion of a query which captures. The
-		// depth of an event is its level in the graph, which is compressed when the ancestors which the query
-		// did not capture are left out.
+		// The events which the graph is built from, in the order of the call: every match of the chain element is
+		// aggregated with its whole subtree, and an event which is already a part of a reported subtree is only
+		// counted once, so a match which is nested inside another match is never counted twice. The depth of an
+		// event is its level in the graph, which is compressed when the ancestors which the query did not match are
+		// left out.
 		std::vector<ThreadCPUEventView::EventView> reported_events;
 
-		if (!query_mapping.HasCapture(query_index))
+		struct CapturedGroup
 		{
-			// The query only selects the stack trees, so the whole tree of the view is aggregated.
-			std::size_t offset = 0;
-			while (true)
+			std::vector<ThreadCPUEventView::EventView> captured;
+		};
+
+		std::vector<CapturedGroup> groups;
+
+		// The mapping reports the matches when they end, so the matches are collected and sorted by their beginning
+		// to get the call order back. A match which begins before the end of the last reported subtree is nested
+		// inside it and its events are already a part of that subtree. Only the outermost matches are aggregated,
+		// which is what keeps a broad element like '%' from creating one group per event.
+		std::vector<ThreadCPUEventView::EventView> matches;
+		query_mapping.ForEachMatchedEvent(event_scope, [&matches](EventQueryMapping::EventMatch const& match)
+		{
+			matches.push_back(match.event_view);
+		});
+
+		std::sort(
+			matches.begin(),
+			matches.end(),
+			[](ThreadCPUEventView::EventView const& left, ThreadCPUEventView::EventView const& right)
 			{
-				auto current = event_scope.FindNextEvent({}, offset);
-				if (!current)
+				return left.index_range.Begin() < right.index_range.Begin();
+			}
+		);
+
+		std::size_t claimed_end = 0;
+		for (auto const& view : matches)
+		{
+			if (view.index_range.Begin() < claimed_end)
+			{
+				continue;
+			}
+			claimed_end = view.index_range.End();
+
+			auto& group = groups.emplace_back();
+			group.captured.push_back(view);
+		}
+
+		// Whether the event at the index of the stack tree is already a part of the graph. The subtree of a
+		// match is reported by the first match which carries it.
+		std::vector<bool> is_added(event_scope.view.size(), false);
+
+		auto append_event = [&reported_events, &is_added](ThreadCPUEventView::EventView view, std::size_t depth)
+		{
+			std::size_t begin = view.index_range.Begin();
+			if (begin >= is_added.size() || is_added[begin])
+			{
+				return;
+			}
+
+			is_added[begin] = true;
+			view.depth = depth;
+			reported_events.push_back(view);
+		};
+
+		for (auto const& group : groups)
+		{
+			assert(!group.captured.empty());
+
+			for (std::size_t capture_index = 0; capture_index < group.captured.size(); ++capture_index)
+			{
+				append_event(group.captured[capture_index], capture_index + 1);
+			}
+
+			// The whole subtree of the last captured event is aggregated under it, the depth of an event
+			// is shifted so that the child of the last captured event is the next level of the graph.
+			auto const& last_captured = group.captured.back();
+			std::size_t last_captured_depth = group.captured.size();
+			std::size_t offset = last_captured.index_range.Begin() + 1;
+			while (offset < last_captured.index_range.End())
+			{
+				auto descendant = event_scope.FindNextEvent({}, { offset, last_captured.index_range.End() });
+				if (!descendant)
 				{
 					break;
 				}
 
-				reported_events.push_back(current);
-				offset = current.index_range.Begin() + 1;
-			}
-		}
-		else {
-			// Every completion of the call chain captures the events of the elements whose timing is
-			// collected, and the whole subtree of the last of them is aggregated under it. An event which is
-			// already a part of another completion is only counted once, so the time of a captured event
-			// which holds several completions is never counted twice.
-			struct CapturedGroup
-			{
-				std::vector<ThreadCPUEventView::EventView> captured;
-			};
-
-			std::vector<CapturedGroup> groups;
-			query_mapping.ForEachMatchedCapture(event_scope, [&groups](std::span<EventQueryMapping::CaptureMatch const> matches)
-			{
-				auto& group = groups.emplace_back();
-				group.captured.reserve(matches.size());
-				for (auto const& match : matches)
-				{
-					group.captured.push_back(match.event_view);
-				}
-			});
-
-			// Whether the event at the index of the stack tree is already a part of the graph. A captured
-			// event which several completions share is reported by the first of them, and the subtree of the
-			// last captured event is reported by the completion which captured it first.
-			std::vector<bool> is_added(event_scope.view.size(), false);
-
-			auto append_event = [&reported_events, &is_added](ThreadCPUEventView::EventView view, std::size_t depth)
-			{
-				std::size_t begin = view.index_range.Begin();
-				if (begin >= is_added.size() || is_added[begin])
-				{
-					return;
-				}
-
-				is_added[begin] = true;
-				view.depth = depth;
-				reported_events.push_back(view);
-			};
-
-			for (auto const& group : groups)
-			{
-				assert(!group.captured.empty());
-
-				for (std::size_t capture_index = 0; capture_index < group.captured.size(); ++capture_index)
-				{
-					append_event(group.captured[capture_index], capture_index + 1);
-				}
-
-				// The whole subtree of the last captured event is aggregated under it, the depth of an event
-				// is shifted so that the child of the last captured event is the next level of the graph.
-				auto const& last_captured = group.captured.back();
-				std::size_t last_captured_depth = group.captured.size();
-				std::size_t offset = last_captured.index_range.Begin() + 1;
-				while (offset < last_captured.index_range.End())
-				{
-					auto descendant = event_scope.FindNextEvent({}, { offset, last_captured.index_range.End() });
-					if (!descendant)
-					{
-						break;
-					}
-
-					append_event(descendant, last_captured_depth + (descendant.depth - last_captured.depth));
-					offset = descendant.index_range.Begin() + 1;
-				}
+				append_event(descendant, last_captured_depth + (descendant.depth - last_captured.depth));
+				offset = descendant.index_range.Begin() + 1;
 			}
 		}
 

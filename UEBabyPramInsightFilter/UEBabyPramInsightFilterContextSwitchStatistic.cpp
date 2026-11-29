@@ -18,7 +18,8 @@ namespace UEBabyPram::InsightFilter
 	{
 		// Sort the time ranges by the begin and merge the ranges which overlap or touch each other, so the
 		// duration of the time window is the sum of the merged ranges and an event which crosses two adjacent
-		// ranges is not counted twice.
+		// ranges is not counted twice. Both brackets of the Time condition only describe the window here, the
+		// events of this parser are clipped to it instead of being selected by it.
 		std::vector<Potato::Misc::IndexSpan<DurationSec>> NormalizeTimeRanges(
 			std::span<Potato::Misc::IndexSpan<DurationSec> const> ranges
 		)
@@ -54,6 +55,21 @@ namespace UEBabyPram::InsightFilter
 			}
 			return merged;
 		}
+
+		// The query carries the bracket of every range, but this parser only reads the span of it: both brackets
+		// describe the window which the events are clipped to.
+		std::vector<Potato::Misc::IndexSpan<DurationSec>> NormalizeTimeRanges(
+			std::span<EventQuery::TimeRange const> ranges
+		)
+		{
+			std::vector<Potato::Misc::IndexSpan<DurationSec>> spans;
+			spans.reserve(ranges.size());
+			for (auto const& range : ranges)
+			{
+				spans.push_back(range.range);
+			}
+			return NormalizeTimeRanges(std::span<Potato::Misc::IndexSpan<DurationSec> const>{ spans });
+		}
 	}
 
 	ContextSwitchStatisticParser::ContextSwitchStatisticParser(Config in_config)
@@ -63,7 +79,7 @@ namespace UEBabyPram::InsightFilter
 		, thread_filter(&resource)
 		, thread_statistics(&resource)
 	{
-		has_time_condition = query.time_condition != EventQuery::TimeConditionKind::None;
+		has_time_condition = !query.time_ranges.empty();
 		if (has_time_condition)
 		{
 			time_ranges = NormalizeTimeRanges(query.time_ranges);
@@ -85,9 +101,11 @@ namespace UEBabyPram::InsightFilter
 
 		for (auto const& element : query.chain)
 		{
-			if (element.kind != EventQuery::ChainElement::Kind::Any)
+			// The chain of this parser is ignored, so only the element which matches every event is accepted: a
+			// regular expression would select less data than the caller wrote, and the chain would not be applied.
+			if (element.matcher)
 			{
-				return u8"The chain of the context switch statistic query only accepts the '%' element: the chain is ignored by this parser, so a regular expression or a statistic element is not accepted";
+				return u8"The chain of the context switch statistic query only accepts the '%' element: the chain is ignored by this parser, so a regular expression is not accepted";
 			}
 		}
 		return {};
