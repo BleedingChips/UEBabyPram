@@ -68,7 +68,7 @@ export namespace UEBabyPram::InsightParser
 		{
 			// How many events one time check point of the block covers: the time of the first event of every
 			// interval is recorded, so the events which end before a time are skipped without scanning them.
-			static constexpr std::size_t check_point_event_interval = 400;
+			static constexpr std::size_t check_point_event_interval = 512;
 
 			// How many time check points one block carries, the last interval may cover fewer events than the
 			// interval, so the count is rounded up.

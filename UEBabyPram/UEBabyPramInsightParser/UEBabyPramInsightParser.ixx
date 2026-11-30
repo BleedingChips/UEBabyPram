@@ -554,9 +554,10 @@ export namespace UEBabyPram::InsightParser
 	//
 	// The time ranges of the frames are kept in the blocks of frame_block_capacity frames: a block is only
 	// allocated when the last one is full, so the frames which are already stored are never moved, and the memory
-	// of the frames which are not recorded yet is not taken at all. The fast check points are kept with the same
-	// granularity, one boundary per block, which is the begin of the first frame of the block, so the block is
-	// both the storage unit and the coarse search step of the frames.
+	// of the frames which are not recorded yet is not taken at all. The fast check points are kept on two levels:
+	// one boundary per block, which is the begin of the first frame of the block, and one every
+	// check_point_frame_interval frames inside the block, so the block is both the storage unit and the coarse
+	// search step of the frames, and a time inside a block is located without scanning the whole block.
 	struct GameFrameRecoder
 	{
 		// The names which the recorder watches, they are the only names which it accepts.
@@ -628,15 +629,36 @@ export namespace UEBabyPram::InsightParser
 		// have to keep its own count, the count of the frames tells how many frames of the last block are used.
 		struct FrameBlock
 		{
+			// How many frames one time check point of the block covers: the time of the first frame of every
+			// interval is recorded, so the frames which end before a time are skipped without scanning them.
+			static constexpr std::size_t check_point_frame_interval = 256;
+
+			// How many time check points one block carries, the last interval may cover fewer frames than the
+			// interval, so the count is rounded up.
+			static constexpr std::size_t check_point_capacity =
+				(frame_block_capacity + check_point_frame_interval - 1) / check_point_frame_interval;
+
 			std::array<Potato::Misc::IndexSpan<DurationSec>, frame_block_capacity> frames;
+			// The time of the first frame of every check_point_frame_interval frames, the times are in the order
+			// of the frames, so a time is located with a binary search over the check points instead of a scan
+			// from the first frame of the block.
+			std::array<DurationSec, check_point_capacity> check_points;
+			// How many check points are valid, the block carries one as soon as its first frame is written.
+			std::size_t check_point_count = 0;
+
+			// The index of the first frame of the block which can carry the point: the frames before it end before
+			// the point, so a scan for the point starts here instead of at the first frame of the block. 0 is
+			// returned when the point is before the beginning of the block.
+			std::size_t LocateFirstFrameIndex(DurationSec point) const;
 		};
 
 		// Append one frame, the block of the frames is only allocated when the last one is full, so the frames
 		// which are already stored are never moved.
 		void AddFrameTimeRange(Potato::Misc::IndexSpan<DurationSec> time_range);
 
-		// The block of the frames which the coarse search has to start with, the boundary which every block starts
-		// at is the begin of its first frame, so the blocks which are entirely before the target point are skipped.
+		// The index of the first frame which the coarse search has to start with: the block which starts at or
+		// before the target point, and the interval of that block which starts at or before it, so the blocks and
+		// the intervals which are entirely before the point are skipped.
 		std::size_t FastLocateFirstFrameIndex(DurationSec time_point) const;
 		// The first frame whose end is greater than the time point, it starts to scan at the index offset.
 		std::size_t LocateFirstFrameEndIndex(DurationSec time_point, std::size_t index_offset) const;

@@ -187,6 +187,11 @@ export namespace UEBabyPram::InsightFilter
 			// not skip the subtree of a merged match, the caller collapses the nested matches of the same query
 			// with this flag.
 			bool is_merged = false;
+			// The FindResult of the matched event and of its ancestors, from the root to the event: the last entry is
+			// the matched event, and the entries before it are its ancestors, so the count of the entries is the depth
+			// of the event plus one. The span points into the scratch stack of the mapping, so it is only valid while
+			// the visitor is running.
+			std::span<ThreadCPUEventView::FindResult const> find_stack;
 		};
 
 		// The visitor of the matches, the match is only valid while the visitor is running, so it must

@@ -1278,6 +1278,7 @@ namespace UEBabyPram::InsightParser
 			// are never moved.
 			auto block = static_cast<FrameBlock*>(resource->allocate(sizeof(FrameBlock), alignof(FrameBlock)));
 			std::construct_at(block);
+			block->check_point_count = 0;
 			frame_blocks.push_back(block);
 
 			// The fast check point of the block is the time of its first frame, and it is recorded when the
@@ -1290,12 +1291,47 @@ namespace UEBabyPram::InsightParser
 		}
 
 		frame_blocks.back()->frames[index_in_block] = time_range;
+
+		// The first frame of every check point interval records the time which the interval begins at, so a time
+		// inside the block is located by the check points instead of a scan from the first frame of the block.
+		auto& block = *frame_blocks.back();
+		if (index_in_block % FrameBlock::check_point_frame_interval == 0)
+		{
+			assert(block.check_point_count < FrameBlock::check_point_capacity);
+			block.check_points[block.check_point_count] = time_range.Begin();
+			block.check_point_count += 1;
+		}
+
 		frame_count += 1;
+	}
+
+	auto GameFrameRecoder::FrameBlock::LocateFirstFrameIndex(DurationSec point) const -> std::size_t
+	{
+		// The check points are the times which the intervals begin at, so the count of the check points which are
+		// before the point is the interval which the scan has to start with. The point is compared with '<' instead
+		// of '<=', because a frame which ends exactly at the point still carries the point: such a frame is before
+		// the point but it is kept by the scan.
+		std::size_t begin = 0;
+		std::size_t end = check_point_count;
+
+		while (begin < end)
+		{
+			std::size_t middle = begin + (end - begin) / 2;
+			if (check_points[middle] < point)
+			{
+				begin = middle + 1;
+			}
+			else {
+				end = middle;
+			}
+		}
+
+		return begin == 0 ? 0 : (begin - 1) * check_point_frame_interval;
 	}
 
 	std::size_t GameFrameRecoder::FastLocateFirstFrameIndex(DurationSec time_point) const
 	{
-		// Every check point is the boundary which a block starts at, so the count of the check points which
+		// Every block check point is the boundary which a block starts at, so the count of the check points which
 		// the target point has reached is the index of the block which the search has to start with.
 		std::size_t block_index = 0;
 		for (; block_index < fast_check_point.size(); ++block_index)
@@ -1303,7 +1339,14 @@ namespace UEBabyPram::InsightParser
 			if (fast_check_point[block_index] > time_point)
 				break;
 		}
-		return block_index * frame_block_capacity;
+
+		if (block_index >= frame_blocks.size())
+		{
+			return block_index * frame_block_capacity;
+		}
+
+		// The check points of the block skip the intervals of the block which are entirely before the point as well.
+		return block_index * frame_block_capacity + frame_blocks[block_index]->LocateFirstFrameIndex(time_point);
 	}
 
 	std::size_t GameFrameRecoder::LocateFirstFrameEndIndex(DurationSec time_point, std::size_t index_offset) const

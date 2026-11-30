@@ -634,7 +634,13 @@ namespace UEBabyPram::InsightFilter
 					}
 
 					is_chain_matched = true;
-					visitor(EventMatch{ event_view, query_index, 0, is_merged });
+					visitor(EventMatch{
+						event_view,
+						query_index,
+						0,
+						is_merged,
+						std::span<ThreadCPUEventView::FindResult const>{ find_stack.data(), valid_size + 1 }
+					});
 					return true;
 				}
 			);
