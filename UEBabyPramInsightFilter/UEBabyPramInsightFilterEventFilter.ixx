@@ -95,9 +95,9 @@ export namespace UEBabyPram::InsightFilter
 			TimeRangeKind kind = TimeRangeKind::Overlap;
 		};
 
-		// The matched event call chain, it carries exactly one element. The element is counted by the parser which
-		// walks the stack tree.
-		std::vector<ChainElement> chain;
+		// The chain element which the query counts, it is the only element of the chain. The element is counted by the
+		// parser which walks the stack tree.
+		ChainElement chain;
 		// The chain of the P condition: the matched event has to carry these events as its ancestors, in the order
 		// of the call. It is empty when the query carries no P condition.
 		std::vector<ChainElement> parent_chain;

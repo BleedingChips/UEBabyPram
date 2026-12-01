@@ -96,10 +96,10 @@ export namespace UEBabyPram::InsightFilter
 		struct Query
 		{
 			Query(std::pmr::memory_resource* resource)
-				: nodes(resource), parent_nodes(resource), child_nodes(resource), thread_ids(resource), thread_system_ids(resource), time_ranges(resource) {}
+				: node(resource), parent_nodes(resource), child_nodes(resource), thread_ids(resource), thread_system_ids(resource), time_ranges(resource) {}
 
-			// The call chain, it carries exactly one element.
-			std::pmr::vector<ChainNode> nodes;
+			// The chain element of the query, it is the only element of the chain.
+			ChainNode node;
 			// The chain of the P condition, it is empty when the query carries no P condition.
 			std::pmr::vector<ChainNode> parent_nodes;
 			// The chain of the C condition, it is empty when the query carries no C condition.
@@ -135,7 +135,8 @@ export namespace UEBabyPram::InsightFilter
 			bool is_marked = false;
 		};
 
-		// The visitor of the exported matches of one event: the event, the query and the chain element which exports it.
+		// The visitor of the exported matches of one event: the event, the query and the chain element which exports
+		// it. The chain carries one element, so its index is always 0.
 		using ExportVisitorT = Potato::TMP::FunctionRef<void(EventID id, std::size_t query_index, std::size_t node_index)>;
 
 		// Resolve one discovered event against the chain of every query. It has to be called once per
@@ -180,16 +181,13 @@ export namespace UEBabyPram::InsightFilter
 			ThreadCPUEventView::EventView event_view;
 			// The index of the query which the event belongs to, see GetQueries().
 			std::size_t query_index = 0;
-			// The index of the chain element of the query which counts the event, it is 0 because the chain carries
-			// exactly one element.
-			std::size_t node_index = 0;
 			// Whether the chain element merges every event which it matches into one statistic. The mapping does
 			// not skip the subtree of a merged match, the caller collapses the nested matches of the same query
 			// with this flag.
 			bool is_merged = false;
-			// The FindResult of the matched event and of its ancestors, from the root to the event: the last entry is
-			// the matched event, and the entries before it are its ancestors, so the count of the entries is the depth
-			// of the event plus one. The span points into the scratch stack of the mapping, so it is only valid while
+			// The FindResult of the ancestors of the matched event, from the root to its parent, so the count of the
+			// entries is the depth of the event. The matched event itself is not a part of the span, its own result is
+			// the event_view above. The span points into the scratch stack of the mapping, so it is only valid while
 			// the visitor is running.
 			std::span<ThreadCPUEventView::FindResult const> find_stack;
 		};

@@ -325,7 +325,7 @@ namespace UEBabyPram::InsightFilter
 					// The chain of the query carries exactly one element, the element carries the statistic of the
 					// query.
 					EventQuery result;
-					result.chain.push_back(production[0].Consume<EventQuery::ChainElement>());
+					result.chain = production[0].Consume<EventQuery::ChainElement>();
 					QueryTailData tail = production[1].Consume<QueryTailData>();
 					result.time_ranges = std::move(tail.time_ranges);
 					result.parent_chain = std::move(tail.parent_chain);

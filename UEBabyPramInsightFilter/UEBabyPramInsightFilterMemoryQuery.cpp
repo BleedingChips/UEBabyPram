@@ -109,7 +109,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool IsMemoryTagNameMatched(EventQuery const& query, std::u8string_view tag_full_name)
 	{
-		if (query.chain.empty() || tag_full_name.empty())
+		if (tag_full_name.empty())
 		{
 			return false;
 		}
@@ -132,7 +132,7 @@ namespace UEBabyPram::InsightFilter
 			begin = separator + 1;
 		}
 
-		auto const& element = query.chain.front();
+		auto const& element = query.chain;
 		for (std::size_t segment_index = 0; segment_index < segments.size(); ++segment_index)
 		{
 			if (!IsMemorySegmentMatched(element, segments[segment_index]))

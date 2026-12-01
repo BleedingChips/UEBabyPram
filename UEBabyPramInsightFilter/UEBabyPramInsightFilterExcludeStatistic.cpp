@@ -62,6 +62,8 @@ namespace UEBabyPram::InsightFilter
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, event_statistics(&resource)
 		, report_order(&resource)
+		, candidate_occurrences(&resource)
+		, matched_occurrences(&resource)
 		, top_count(in_config.top_count)
 	{
 	}
@@ -143,59 +145,82 @@ namespace UEBabyPram::InsightFilter
 	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
 	{
 		// The query system has already filtered the chain element, the time and the thread, so every match is an
-		// occurrence which the query counts. A merged query reports every nested match as well, and the query system
-		// does not skip its subtree: the walk reports the events when they end, so the nested matches of the merged
-		// query are the latest entries and the outer match replaces them here. Two nested matches of a non-merged
-		// query with the same id are the same call reported twice, so only the outer one is counted; the index range
-		// also detects this when the time range of the inner call is empty, the same as the statistics of -es.
-		std::pmr::vector<ThreadCPUEventView::EventView> occurrences(&resource);
+		// occurrence which the query counts. The walk visits the events of a stack tree in postorder, so the matches
+		// of a subtree are the tail of the candidate buffer when the event which contains them is reported:
+		// - the merged element replaces every nested match with the outer one, so the nested matches are popped from
+		//   the tail;
+		// - a non-merged element counts one occurrence of an event id, so a match which carries a same-id ancestor is
+		//   only kept as a candidate until the ancestor replaces it. A candidate whose same-id ancestor is not a
+		//   match of the query is a real occurrence when the tree ends.
+		// The parser carries one query, so the candidates are only flushed at the end of the tree.
+		candidate_occurrences.clear();
+		matched_occurrences.clear();
+
+		auto append_candidates = [this]()
+		{
+			matched_occurrences.insert(
+				matched_occurrences.end(),
+				std::make_move_iterator(candidate_occurrences.begin()),
+				std::make_move_iterator(candidate_occurrences.end())
+			);
+			candidate_occurrences.clear();
+		};
 
 		query_mapping.ForEachMatchedEvent(event_scope, [&](EventQueryMapping::EventMatch const& match) {
-			ThreadCPUEventView::EventView event_view = match.event_view;
-
 			if (match.is_merged)
 			{
-				while (!occurrences.empty() && event_view.index_range.IsContainsOrEqual(occurrences.back().index_range))
+				while (
+					!candidate_occurrences.empty()
+					&& match.event_view.index_range.IsContainsOrEqual(candidate_occurrences.back().index_range)
+					)
 				{
-					occurrences.pop_back();
+					candidate_occurrences.pop_back();
 				}
 
-				if (!occurrences.empty() && occurrences.back().index_range.IsContainsOrEqual(event_view.index_range))
-				{
-					return;
-				}
-
-				occurrences.push_back(event_view);
+				candidate_occurrences.push_back(match.event_view);
 				return;
 			}
 
-			for (std::size_t index = 0; index < occurrences.size();)
+			// A same-id nested match which this event contains is the recursive call which this event replaces.
+			for (std::size_t index = 0; index < candidate_occurrences.size();)
 			{
-				auto const& exist = occurrences[index];
+				auto const& nested = candidate_occurrences[index];
 				if (
-					exist.event_id == event_view.event_id
-					&& exist.index_range.IsOverlap(event_view.index_range)
+					nested.event_id == match.event_view.event_id
+					&& match.event_view.index_range.IsContainsOrEqual(nested.index_range)
 					)
 				{
-					// A same-id event can only be nested inside the other one in a stack tree. The outer one is the
-					// call, the inner one is the recursive call which is already a part of it, and the index range
-					// also tells this for a call whose time range is empty.
-					if (exist.index_range.IsContainsOrEqual(event_view.index_range))
-					{
-						return;
-					}
-
-					occurrences.erase(occurrences.begin() + index);
+					candidate_occurrences.erase(candidate_occurrences.begin() + index);
 					continue;
 				}
 
 				++index;
 			}
 
-			occurrences.push_back(event_view);
+			// A same-id ancestor makes this match the recursive call of the ancestor, which replaces it when it is
+			// reported. A match without such an ancestor is an occurrence now, it is never compared again.
+			bool has_same_id_ancestor = false;
+			for (auto const& ancestor : match.find_stack)
+			{
+				if (ancestor.event_id == match.event_view.event_id)
+				{
+					has_same_id_ancestor = true;
+					break;
+				}
+			}
+
+			if (has_same_id_ancestor)
+			{
+				candidate_occurrences.push_back(match.event_view);
+			}
+			else {
+				matched_occurrences.push_back(match.event_view);
+			}
 		});
 
-		for (auto const& occurrence : occurrences)
+		append_candidates();
+
+		for (auto const& occurrence : matched_occurrences)
 		{
 			auto const name = event_names.find(occurrence.event_id.id);
 			if (name == event_names.end())

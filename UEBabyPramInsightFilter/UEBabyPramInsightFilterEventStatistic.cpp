@@ -35,21 +35,6 @@ namespace UEBabyPram::InsightFilter
 			return pattern;
 		}
 
-		// One match of the query system which survives the collapsing of the identical calls.
-		struct MatchedOccurrence
-		{
-			ThreadCPUEventView::EventView event_view;
-			std::size_t query_index = 0;
-			// The index of the chain element which reports the occurrence, it tells the kind of the statistic and the
-			// element of a merged statistic.
-			std::size_t node_index = 0;
-			// Whether the query merges every event which it matches into one statistic. The query system reports
-			// every nested match of such a query, and the outer one replaces the nested ones here.
-			bool is_merged = false;
-			// Whether an outer match of the same merged query has already replaced this occurrence.
-			bool removed = false;
-		};
-
 	}
 
 	EventStatisticParser::EventStatisticParser(Config in_config)
@@ -59,7 +44,11 @@ namespace UEBabyPram::InsightFilter
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ std::move(in_config.queries), &resource })
 		, event_statistic_records(&resource)
+		, event_record_indices(&resource)
+		, merged_record_indices(&resource)
 		, event_statistics(&resource)
+		, candidate_occurrences(&resource)
+		, matched_occurrences(&resource)
 		, top_count(in_config.top_count)
 		, top_occurrence_buffer_limit(GetTopNBufferLimit(in_config.top_count))
 		, duration_bucket_count(in_config.duration_bucket_count)
@@ -69,6 +58,14 @@ namespace UEBabyPram::InsightFilter
 		// ones which are ready to be analyzed.
 		auto queries = query_mapping.GetQueries();
 		assert(!queries.empty());
+
+		// Every query carries one block map, and one merged record at most.
+		event_record_indices.reserve(queries.size());
+		for (std::size_t index = 0; index < queries.size(); ++index)
+		{
+			event_record_indices.emplace_back(&resource);
+		}
+		merged_record_indices.resize(queries.size(), std::numeric_limits<std::size_t>::max());
 	}
 
 	void EventStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
@@ -175,108 +172,123 @@ namespace UEBabyPram::InsightFilter
 		// with the event which begins a frame is the time range of that frame.
 		game_frame_recoder.OnCPUStackTree(event_scope);
 
-		// The query system has already filtered the thread, the time and the P and the C condition of every
-		// query, so every match which it visits is an occurrence which the query counts, and the
-		// statistics of the match only have to be accumulated.
+		// The query system has already filtered the thread, the time and the P and the C condition of every query, so
+		// every match which it visits is an occurrence which the query counts. The walk visits the matches of one
+		// query together, and the events of a stack tree in postorder, which is what the two buffers below use:
 		//
-		// A merged query reports every nested match as well, because the query system does not skip its subtree.
-		// The matches of one query are collected first, and the outer match replaces the nested ones; the walk
-		// reports the events when they end, so the nested matches of one query are the latest entries of that
-		// query in the buffer.
+		// - A merged query replaces every nested match with the outer one: the walk reports the events of a subtree
+		//   before the event which contains them, so the nested matches are the tail of the candidate buffer when the
+		//   outer event is reported, and they are dropped from the tail.
+		// - A non-merged query counts one occurrence of an event id, and the recursive call of a same-id ancestor is
+		//   not a second occurrence: a match which carries a same-id ancestor only waits in the candidate buffer, the
+		//   ancestor drops it when it is reported. A candidate whose same-id ancestor is not a match of the query
+		//   stays in the buffer until the query ends, and it is a real occurrence then.
 		//
-		// Two matches of a non-merged query may be the same call, though: an event may be nested inside another
-		// event with the same id, so the same call can be reported more than once. A same-id event can only be
-		// nested inside the other one in a stack tree, so the outer index range is the one which is kept; the
-		// index range also detects the nesting when the time range of the inner call is empty. The matches of two
-		// queries are never compared, so the same event is still counted independently by both of them.
-		std::pmr::vector<MatchedOccurrence> occurrences(&resource);
-		// The indices of the occurrences of a non-merged query which carry one event id. Only the occurrences of
-		// the same id can be the same call, so this avoids a scan of every occurrence of the tree for every match.
-		std::pmr::map<std::pair<std::size_t, std::size_t>, std::pmr::vector<std::size_t>> occurrences_by_id(&resource);
+		// The occurrences of the whole tree are collected first, so an occurrence is never compared with the ones
+		// which follow it once it is moved into the matched buffer.
+		candidate_occurrences.clear();
+		matched_occurrences.clear();
+
+		std::size_t current_query_index = std::numeric_limits<std::size_t>::max();
+
+		auto append_candidates = [this]()
+		{
+			matched_occurrences.insert(
+				matched_occurrences.end(),
+				std::make_move_iterator(candidate_occurrences.begin()),
+				std::make_move_iterator(candidate_occurrences.end())
+			);
+			candidate_occurrences.clear();
+		};
 
 		query_mapping.ForEachMatchedEvent(event_scope, [&](EventQueryMapping::EventMatch const& match) {
-			EventID event_id = match.event_view.event_id;
+			// The matches of one query are visited together: the candidates of the previous query are complete when
+			// the query changes, and every one of them is a real occurrence then.
+			if (match.query_index != current_query_index)
+			{
+				append_candidates();
+				current_query_index = match.query_index;
+			}
 
 			if (match.is_merged)
 			{
-				for (std::size_t index = occurrences.size(); index > 0; --index)
+				// The walk reports the events in postorder, so the matches of the subtree which the event contains are
+				// the tail of the buffer, and the outer match replaces them.
+				while (!candidate_occurrences.empty())
 				{
-					auto& exist = occurrences[index - 1];
-					if (exist.query_index != match.query_index || exist.removed)
+					auto const& nested = candidate_occurrences.back();
+					if (!match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range))
 					{
-						continue;
+						break;
 					}
-
-					if (match.event_view.index_range.IsContainsOrEqual(exist.event_view.index_range))
-					{
-						exist.removed = true;
-						continue;
-					}
-
-					// An outer match which is already kept makes this one redundant. The postorder walk does not
-					// produce it before the outer match, but the check keeps the buffer independent of the order.
-					if (exist.event_view.index_range.IsContainsOrEqual(match.event_view.index_range))
-					{
-						return;
-					}
-
-					break;
+					candidate_occurrences.pop_back();
 				}
 
-				occurrences.push_back(MatchedOccurrence{
-					match.event_view,
-					match.query_index,
-					match.node_index,
-					true
-				});
+				candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
 				return;
 			}
 
-			auto key = std::pair{ match.query_index, event_id.id };
-			auto& indices = occurrences_by_id[key];
-
-			for (std::size_t index = 0; index < indices.size();)
+			// A same-id nested match which this event contains is the recursive call which this event replaces.
+			for (std::size_t index = 0; index < candidate_occurrences.size();)
 			{
-				auto& exist = occurrences[indices[index]];
-				if (exist.removed)
+				auto const& nested = candidate_occurrences[index];
+				if (
+					nested.event_view.event_id == match.event_view.event_id
+					&& match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range)
+					)
 				{
-					indices.erase(indices.begin() + index);
-					continue;
-				}
-
-				if (exist.event_view.index_range.IsOverlap(match.event_view.index_range))
-				{
-					// A same-id event can only be nested inside the other one in a stack tree. The outer one is the
-					// call, the inner one is the recursive call which is already a part of it, and the index range
-					// also tells this for a call whose time range is empty.
-					if (exist.event_view.index_range.IsContainsOrEqual(match.event_view.index_range))
-					{
-						return;
-					}
-
-					exist.removed = true;
-					indices.erase(indices.begin() + index);
+					candidate_occurrences.erase(candidate_occurrences.begin() + index);
 					continue;
 				}
 
 				++index;
 			}
 
-			indices.push_back(occurrences.size());
-			occurrences.push_back(MatchedOccurrence{ match.event_view, match.query_index, match.node_index, false });
-		});
-
-		// The occurrences which are left are the calls which have to be counted, the exclude time of an
-		// occurrence is the duration of its subtree without the time of its child events. The record of the
-		// occurrence is keyed by the query, the element and the id of the event, so every id is counted separately
-		// and the record keeps no name: the name is resolved when the records are aggregated in AllAnalyzeDone().
-		for (auto const& occurrence : occurrences)
-		{
-			if (occurrence.removed)
+			// A same-id ancestor makes this match the recursive call of the ancestor, which is reported later and
+			// replaces it. A match without such an ancestor is an occurrence now, it is never compared again.
+			bool has_same_id_ancestor = false;
+			for (auto const& ancestor : match.find_stack)
 			{
-				continue;
+				if (ancestor.event_id == match.event_view.event_id)
+				{
+					has_same_id_ancestor = true;
+					break;
+				}
 			}
 
+			if (has_same_id_ancestor)
+			{
+				candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
+			}
+			else {
+				matched_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
+			}
+		});
+
+		append_candidates();
+
+		// The listener of the context switch events of the stack tree is created once and shared by every
+		// occurrence of the tree, so the events of the thread are only collected once per tree. An occurrence
+		// reads the time which its thread spent out of the CPU from the blocks which the listener collected.
+		std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
+		if (top_count != 0 && !matched_occurrences.empty())
+		{
+			if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info)
+			{
+				if (auto tree_time_range = event_scope.GetTimeRange(); tree_time_range)
+				{
+					context_switch_listener = context_switch_streamer.AddListener(
+						thread_info->thread_system_id,
+						*tree_time_range
+					);
+				}
+			}
+		}
+
+		// The occurrences which are kept are the calls which have to be counted, the exclude time of an occurrence is
+		// the duration of its subtree without the time of its child events.
+		for (auto const& occurrence : matched_occurrences)
+		{
 			DurationSec exclude_time = DurationSec::zero();
 			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence.event_view); exclude_statistic)
 			{
@@ -285,36 +297,160 @@ namespace UEBabyPram::InsightFilter
 
 			EventStatisticRecord& record = AddEventStatisticRecord(
 				occurrence.query_index,
-				occurrence.node_index,
 				occurrence.event_view.event_id
 			);
 
-			RecordEventOccurrence(event_scope, occurrence.event_view, exclude_time, record);
+			RecordEventOccurrence(event_scope, occurrence.event_view, exclude_time, record, context_switch_listener);
 		}
 	}
 
-	EventStatisticParser::EventStatisticRecord& EventStatisticParser::AddEventStatisticRecord(std::size_t query_index, std::size_t node_index, EventID id)
+	auto EventStatisticParser::FindEventRecordBlock(EventRecordIndex& index, std::size_t event_id) -> EventRecordBlock*
 	{
-		// The record is keyed by the query, the chain element and the id of the event, so every id is counted
-		// separately and an occurrence finds its record without walking the statistics. The name of the event is not
-		// stored here: it is resolved from the events manager when the records are aggregated in AllAnalyzeDone().
-		auto key = std::make_tuple(query_index, node_index, id.id);
-		auto found = event_statistic_record_indices.find(key);
-		if (found != event_statistic_record_indices.end())
+		// The blocks of the sequential queue begin at 0 and they are next to each other, so the block of the id is
+		// the id divided by the capacity of a block.
+		auto block_index = event_id / event_record_block_capacity;
+		if (block_index < index.sequential_blocks.size())
 		{
-			return event_statistic_records[found->second];
+			return index.sequential_blocks[block_index];
 		}
 
-		std::size_t index = event_statistic_records.size();
-		auto& record = event_statistic_records.emplace_back(&resource);
-		record.query_index = query_index;
-		record.node_index = node_index;
-		record.event_id = id;
-		event_statistic_record_indices.emplace(std::move(key), index);
-		return record;
+		// The blocks of the random queue are not next to each other, every one of them carries the index which it
+		// begins at, so the block of the id is found by searching the beginning of the blocks.
+		for (auto const& random_block : index.random_blocks)
+		{
+			if (random_block.begin_index <= event_id && event_id < random_block.begin_index + event_record_block_capacity)
+			{
+				return random_block.block;
+			}
+		}
+
+		return nullptr;
 	}
 
-	void EventStatisticParser::RecordEventOccurrence(ThreadCPUEventView event_scope, ThreadCPUEventView::EventView event_view, DurationSec exclude_time, EventStatisticRecord& record)
+	auto EventStatisticParser::CreateEventRecordBlock(EventRecordIndex& index, std::size_t event_id) -> EventRecordBlock*
+	{
+		// The block is aligned to its capacity, so the index of the block inside it is the remainder of the id, and
+		// the block of the id is found by the id divided by the capacity.
+		auto begin_index = (event_id / event_record_block_capacity) * event_record_block_capacity;
+
+		auto block = static_cast<EventRecordBlock*>(resource.allocate(sizeof(EventRecordBlock), alignof(EventRecordBlock)));
+		// Every slot of the block is initialized with no id, so a slot which is not used tells it by its id.
+		std::construct_at(block);
+
+		// The block is moved into the sequential queue when it is next to the last block of it, and it is kept in the
+		// random queue otherwise, which finds the block of an id by the index which it begins at.
+		if (begin_index == index.sequential_blocks.size() * event_record_block_capacity)
+		{
+			index.sequential_blocks.push_back(block);
+
+			// The new block may make the blocks of the random queue next to the sequential queue, so the random
+			// queue is scanned again after a block is moved into the sequential queue, until none of its blocks
+			// fits any more.
+			bool moved = true;
+			while (moved)
+			{
+				moved = false;
+				for (auto ite = index.random_blocks.begin(); ite != index.random_blocks.end(); ++ite)
+				{
+					if (ite->begin_index == index.sequential_blocks.size() * event_record_block_capacity)
+					{
+						index.sequential_blocks.push_back(ite->block);
+						index.random_blocks.erase(ite);
+						moved = true;
+						break;
+					}
+				}
+			}
+		}
+		else {
+			index.random_blocks.push_back(RandomEventRecordBlock{ block, begin_index });
+		}
+
+		return block;
+	}
+
+	EventStatisticParser::EventStatisticRecord& EventStatisticParser::AddEventStatisticRecord(std::size_t query_index, EventID id)
+	{
+		// The id is looked up in the block map of the query first: the block maps the id directly to the index of its
+		// record, so the record of an id which is already counted is found without a search.
+		auto& record_index = event_record_indices[query_index];
+		auto* block = FindEventRecordBlock(record_index, id.id);
+		if (block != nullptr)
+		{
+			auto& slot = block->slots[id.id % event_record_block_capacity];
+			if (slot.event_id == id)
+			{
+				return event_statistic_records[slot.record_index];
+			}
+		}
+
+		auto const& query = query_mapping.GetQueries()[query_index];
+		bool is_merged = IsMergedKind(query.node.kind);
+
+		std::size_t index = std::numeric_limits<std::size_t>::max();
+		if (is_merged)
+		{
+			// The merged element counts every event which it matches into one statistic, so the first id creates the
+			// record and every id which follows is mapped to it, regardless of the name of the event.
+			index = merged_record_indices[query_index];
+			if (index == std::numeric_limits<std::size_t>::max())
+			{
+				index = event_statistic_records.size();
+				auto& record = event_statistic_records.emplace_back(&resource);
+				record.query_index = query_index;
+				merged_record_indices[query_index] = index;
+			}
+		}
+		else {
+			// The record is shared by the ids which carry the same name: the name of the new id is looked up in the
+			// records of the query, and the id is mapped to the record of that name when it exists.
+			auto event_spec = events_manager.GetEventSpec(id);
+			if (event_spec)
+			{
+				auto key = std::pair{ query_index, event_spec.name_view };
+				auto found = name_record_indices.find(key);
+				if (found != name_record_indices.end())
+				{
+					index = found->second;
+				}
+			}
+
+			if (index == std::numeric_limits<std::size_t>::max())
+			{
+				index = event_statistic_records.size();
+				auto& record = event_statistic_records.emplace_back(&resource);
+				record.query_index = query_index;
+				if (event_spec)
+				{
+					record.event_name = event_spec.name_view;
+					name_record_indices.emplace(
+						std::pair{ query_index, event_spec.name_view },
+						index
+					);
+				}
+			}
+		}
+
+		// The id is mapped to the record and added to it, so the record keeps every id which it counts.
+		if (block == nullptr)
+		{
+			block = CreateEventRecordBlock(record_index, id.id);
+		}
+
+		auto& slot = block->slots[id.id % event_record_block_capacity];
+		slot.event_id = id;
+		slot.record_index = index;
+		event_statistic_records[index].event_ids.push_back(id);
+		return event_statistic_records[index];
+	}
+
+	void EventStatisticParser::RecordEventOccurrence(
+		ThreadCPUEventView event_scope,
+		ThreadCPUEventView::EventView event_view,
+		DurationSec exclude_time,
+		EventStatisticRecord& record,
+		std::shared_ptr<ContextSwitchStreamer::Listener> const& context_switch_listener
+	)
 	{
 		// The duration of the occurrence is the whole time which it takes.
 		DurationSec duration = event_view.time_range.Size();
@@ -353,20 +489,11 @@ namespace UEBabyPram::InsightFilter
 		occurrence.exclude_time_without_context_switch = exclude_time;
 		occurrence.thread_id = event_scope.thread_id;
 
-		// The listener of the context switch events of the occurrence is created with the time range of the stack
-		// tree which the occurrence is in, so the events of the thread which are in the range of the tree are
-		// collected for the occurrence, and the occurrence reads the time which its thread spent out of the CPU from
-		// the blocks which the listener collected.
-		if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info)
-		{
-			if (auto stack_tree_time_range = event_scope.GetTimeRange(); stack_tree_time_range)
-			{
-				occurrence.context_switch_listener = context_switch_streamer.AddListener(
-					thread_info->thread_system_id,
-					*stack_tree_time_range
-				);
-			}
-		}
+		// The listener of the context switch events of the occurrence is the one of the stack tree which the
+		// occurrence is in: the events of the thread which are in the range of the tree are collected once for every
+		// tree and shared by every occurrence of it, and the occurrence reads the time which its thread spent out of
+		// the CPU from the blocks which the listener collected.
+		occurrence.context_switch_listener = context_switch_listener;
 
 		// The buffer is only sorted when it carries more than top_count plus the slack, so the sort is paid once per
 		// slack occurrences instead of once per occurrence: the sort keeps the longest top_count occurrences, the ones
@@ -391,95 +518,39 @@ namespace UEBabyPram::InsightFilter
 		// trace as well when their statistic is read below.
 		context_switch_streamer.Flush();
 
-		// The records are aggregated by name, which is where the name of the event is resolved: a normal element
-		// reports one statistic per name, so the ids which carry the same name share it, and a merged element reports
-		// one statistic per element, so every id which the element matched is counted together. The records are
-		// sorted by the key of the group first, so the records of one group are next to each other.
-		struct GroupKey
-		{
-			std::size_t query_index = 0;
-			bool is_merged = false;
-			// The element of a merged group, the name of a normal group.
-			std::size_t node_index = 0;
-			std::u8string_view event_name;
-		};
-
-		std::vector<std::pair<GroupKey, std::size_t>> groups;
-		groups.reserve(event_statistic_records.size());
-
-		for (std::size_t index = 0; index < event_statistic_records.size(); ++index)
-		{
-			auto const& record = event_statistic_records[index];
-			auto const& node = query_mapping.GetQueries()[record.query_index].nodes[record.node_index];
-			bool is_merged = IsMergedKind(node.kind);
-
-			GroupKey key{ record.query_index, is_merged, record.node_index, {} };
-			if (!is_merged)
-			{
-				auto event_spec = events_manager.GetEventSpec(record.event_id);
-				if (!event_spec)
-				{
-					// The name of the event is not discovered, so the report would carry no name for it.
-					continue;
-				}
-				key.event_name = event_spec.name_view;
-			}
-
-			groups.emplace_back(key, index);
-		}
-
-		auto is_group_less = [](std::pair<GroupKey, std::size_t> const& left, std::pair<GroupKey, std::size_t> const& right) {
-			if (left.first.query_index != right.first.query_index)
-			{
-				return left.first.query_index < right.first.query_index;
-			}
-			if (left.first.is_merged != right.first.is_merged)
-			{
-				return left.first.is_merged < right.first.is_merged;
-			}
-			if (left.first.is_merged)
-			{
-				return left.first.node_index < right.first.node_index;
-			}
-			return left.first.event_name < right.first.event_name;
-		};
-
-		std::sort(groups.begin(), groups.end(), is_group_less);
-
-		auto is_same_group = [](GroupKey const& left, GroupKey const& right) {
-			if (left.query_index != right.query_index || left.is_merged != right.is_merged)
-			{
-				return false;
-			}
-			return left.is_merged ? left.node_index == right.node_index : left.event_name == right.event_name;
-		};
-
+		// The records are the statistics already: the ids which carry the same name share one record, and a merged
+		// element shares one record with every id of the query, so the names do not have to be merged here again.
 		event_statistics.clear();
+		event_statistics.reserve(event_statistic_records.size());
 
-		for (std::size_t group_begin = 0; group_begin < groups.size();)
+		for (auto& record : event_statistic_records)
 		{
-			std::size_t group_end = group_begin + 1;
-			while (group_end < groups.size() && is_same_group(groups[group_begin].first, groups[group_end].first))
+			if (record.count == 0)
 			{
-				++group_end;
+				continue;
 			}
 
-			GroupKey const& key = groups[group_begin].first;
+			auto const& query = query_mapping.GetQueries()[record.query_index];
+			bool is_merged = IsMergedKind(query.node.kind);
+			if (!is_merged && record.event_name.empty())
+			{
+				// The name of the event is not discovered, so the report would carry no name for it.
+				continue;
+			}
 
 			auto& statistic = event_statistics.emplace_back(&resource);
-			statistic.query_index = key.query_index;
-			statistic.is_merged = key.is_merged;
+			statistic.query_index = record.query_index;
+			statistic.is_merged = is_merged;
 
-			if (key.is_merged)
+			if (is_merged)
 			{
 				// The name of a merged statistic is the regular expression of its element, it is written back with the
 				// delimiters of the query grammar, so the report tells which element the timing belongs to. The element
 				// which matches every event carries no regular expression, so its name is the pattern which matches
 				// every name instead.
-				auto const& node = query_mapping.GetQueries()[key.query_index].nodes[key.node_index];
-				if (node.matcher)
+				if (query.node.matcher)
 				{
-					std::string_view pattern = node.matcher->pattern();
+					std::string_view pattern = query.node.matcher->pattern();
 					statistic.event_name.push_back(u8'\u005e');
 					statistic.event_name.append(
 						reinterpret_cast<char8_t const*>(pattern.data()),
@@ -492,60 +563,42 @@ namespace UEBabyPram::InsightFilter
 				}
 			}
 			else {
-				statistic.event_name.assign(key.event_name.begin(), key.event_name.end());
+				statistic.event_name.assign(record.event_name.begin(), record.event_name.end());
 			}
 
-			for (std::size_t index = group_begin; index < group_end; ++index)
-			{
-				auto& record = event_statistic_records[groups[index].second];
-
-				statistic.count += record.count;
-				statistic.total_duration += record.total_duration;
-				statistic.total_exclude_time += record.total_exclude_time;
-
-				statistic.durations.insert(
-					statistic.durations.end(),
-					std::make_move_iterator(record.durations.begin()),
-					std::make_move_iterator(record.durations.end())
-				);
-				statistic.occurrence_time_ranges.insert(
-					statistic.occurrence_time_ranges.end(),
-					std::make_move_iterator(record.occurrence_time_ranges.begin()),
-					std::make_move_iterator(record.occurrence_time_ranges.end())
-				);
-
-				if (key.is_merged)
-				{
-					// The records of a merged element are keyed by the id of the event, so the ids are unique already.
-					statistic.event_ids.push_back(record.event_id);
-				}
-				else if (std::find(statistic.event_ids.begin(), statistic.event_ids.end(), record.event_id) == statistic.event_ids.end())
-				{
-					statistic.event_ids.push_back(record.event_id);
-				}
-
-				statistic.top_occurrences.insert(
-					statistic.top_occurrences.end(),
-					std::make_move_iterator(record.top_occurrences.begin()),
-					std::make_move_iterator(record.top_occurrences.end())
-				);
-
-				if (statistic.top_occurrences.size() > top_occurrence_buffer_limit)
-				{
-					SortAndTrimTopN(
-						statistic.top_occurrences,
-						top_count,
-						[](TopEventOccurrence const& item) { return item.time_range.Size(); }
-					);
-				}
-			}
-
-			group_begin = group_end;
+			statistic.count = record.count;
+			statistic.total_duration = record.total_duration;
+			statistic.total_exclude_time = record.total_exclude_time;
+			statistic.durations = std::move(record.durations);
+			statistic.occurrence_time_ranges = std::move(record.occurrence_time_ranges);
+			statistic.top_occurrences = std::move(record.top_occurrences);
+			statistic.event_ids = std::move(record.event_ids);
 		}
 
-		// The records are only needed to build the statistics of the names, so their memory is given back here.
+		// The statistics are ordered by the query, the names before the merged element of the query, and then by the
+		// name, which is the order which the report and the CSV file use.
+		std::sort(
+			event_statistics.begin(),
+			event_statistics.end(),
+			[](EventStatistic const& left, EventStatistic const& right)
+			{
+				if (left.query_index != right.query_index)
+				{
+					return left.query_index < right.query_index;
+				}
+				if (left.is_merged != right.is_merged)
+				{
+					return left.is_merged < right.is_merged;
+				}
+				return left.event_name < right.event_name;
+			}
+		);
+
+		// The records are only needed to build the statistics, so their memory is given back here.
 		event_statistic_records.clear();
-		event_statistic_record_indices.clear();
+		event_record_indices.clear();
+		merged_record_indices.clear();
+		name_record_indices.clear();
 
 		for (auto& statistic : event_statistics)
 		{
@@ -961,7 +1014,7 @@ namespace UEBabyPram::InsightFilter
 			}
 		};
 
-		append_chain(query.nodes);
+		append_element(query.node);
 
 		// The conditions may be written in any order, the order below is the one which the report uses.
 		if (!query.time_ranges.empty())

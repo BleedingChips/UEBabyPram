@@ -31,7 +31,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The version of the tool, which -v --version reports. It is kept in the command line of this tool only, so the
 		// log filter carries its own version and a new version of one tool never rebuilds the other one.
-		constexpr std::string_view version = "1.4";
+		constexpr std::string_view version = "1.5";
 
 		void PrintGeneralHelp()
 		{

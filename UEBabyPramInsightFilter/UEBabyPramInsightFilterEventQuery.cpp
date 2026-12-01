@@ -347,12 +347,7 @@ namespace UEBabyPram::InsightFilter
 		template<typename CallbackT>
 		bool WalkQueryMatches(EventTreeCursor& cursor, EventQueryMapping::Query const& query, CallbackT&& callback)
 		{
-			if (query.nodes.empty())
-			{
-				return false;
-			}
-
-			auto const& main_node = query.nodes.front();
+			auto const& main_node = query.node;
 
 			bool matched = false;
 			std::size_t index = 0;
@@ -403,31 +398,31 @@ namespace UEBabyPram::InsightFilter
 	{
 		for (auto& query : in_config.queries)
 		{
-			assert(query.chain.size() == 1);
-
-			// The query is turned into the query system of the mapping, the regular expressions of its
-			// chain are kept, they are the place where the ids of the events are collected.
+			// The query is turned into the query system of the mapping, the regular expression of its
+			// chain and of the P and the C condition are kept, they are the place where the ids of the events are
+			// collected.
 			auto& target = queries.emplace_back(&resource);
 			target.thread_matcher = std::move(query.thread_matcher);
 			target.time_ranges.assign(query.time_ranges.begin(), query.time_ranges.end());
 
-			auto add_nodes = [&](
+			target.node.kind = query.chain.kind;
+			target.node.matcher = std::move(query.chain.matcher);
+
+			auto add_condition_nodes = [&](
 				std::vector<EventQuery::ChainElement>& elements,
-				std::pmr::vector<ChainNode>& nodes,
-				bool is_condition
+				std::pmr::vector<ChainNode>& nodes
 			)
 			{
 				for (auto& element : elements)
 				{
 					auto& node = nodes.emplace_back(&resource);
-					node.kind = is_condition ? EventQuery::ChainElement::Kind::ConditionOnly : element.kind;
+					node.kind = EventQuery::ChainElement::Kind::ConditionOnly;
 					node.matcher = std::move(element.matcher);
 				}
 			};
 
-			add_nodes(query.chain, target.nodes, false);
-			add_nodes(query.parent_chain, target.parent_nodes, true);
-			add_nodes(query.child_chain, target.child_nodes, true);
+			add_condition_nodes(query.parent_chain, target.parent_nodes);
+			add_condition_nodes(query.child_chain, target.child_nodes);
 		}
 	}
 
@@ -444,67 +439,68 @@ namespace UEBabyPram::InsightFilter
 		{
 			auto& query = queries[query_index];
 
-			auto add_nodes = [&](std::pmr::vector<ChainNode>& nodes, bool is_chain)
+			auto add_node = [&](ChainNode& node, bool is_chain)
 			{
-				for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index)
+				// The element which matches any event carries no regular expression, so no name has to be matched
+				// for it. Only the chain element collects the timing, the elements of the conditions only complete
+				// the condition.
+				if (node.matcher == nullptr)
 				{
-					auto& node = nodes[node_index];
-
-					// The element which matches any event carries no regular expression, so no name has to be matched
-					// for it. Only the chain element collects the timing, the elements of the conditions only complete
-					// the condition.
-					if (node.matcher == nullptr)
-					{
-						result.is_matched = true;
-						if (is_chain && IsStatisticKind(node.kind))
-						{
-							result.is_exported = true;
-							if (visitor)
-							{
-								visitor(id, query_index, node_index);
-							}
-						}
-						continue;
-					}
-
-					// The whole name has to be matched, the same as the name of a thread.
-					if (!IsEventNameMatched(*node.matcher, event_name))
-					{
-						continue;
-					}
-
-					// The element resolves every id only once: an id which the element already carries is not added
-					// again, and it is neither reported as matched nor exported again, so a name which is discovered
-					// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
-					// which has already deduplicated the events skips the lookup, which is the price of the dedup.
-					if (!skip_dedup)
-					{
-						if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
-						{
-							result.is_marked = true;
-							continue;
-						}
-					}
-
-					node.event_ids.push_back(id);
 					result.is_matched = true;
-
-					// Only the chain element whose timing is collected exports the event, the elements of the P and the
-					// C condition resolve the condition without exporting anything.
 					if (is_chain && IsStatisticKind(node.kind))
 					{
 						result.is_exported = true;
 						if (visitor)
 						{
-							visitor(id, query_index, node_index);
+							visitor(id, query_index, 0);
 						}
+					}
+					return;
+				}
+
+				// The whole name has to be matched, the same as the name of a thread.
+				if (!IsEventNameMatched(*node.matcher, event_name))
+				{
+					return;
+				}
+
+				// The element resolves every id only once: an id which the element already carries is not added
+				// again, and it is neither reported as matched nor exported again, so a name which is discovered
+				// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
+				// which has already deduplicated the events skips the lookup, which is the price of the dedup.
+				if (!skip_dedup)
+				{
+					if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
+					{
+						result.is_marked = true;
+						return;
+					}
+				}
+
+				node.event_ids.push_back(id);
+				result.is_matched = true;
+
+				// Only the chain element whose timing is collected exports the event, the elements of the P and the
+				// C condition resolve the condition without exporting anything.
+				if (is_chain && IsStatisticKind(node.kind))
+				{
+					result.is_exported = true;
+					if (visitor)
+					{
+						visitor(id, query_index, 0);
 					}
 				}
 			};
 
-			add_nodes(query.nodes, true);
-			add_nodes(query.parent_nodes, false);
-			add_nodes(query.child_nodes, false);
+			add_node(query.node, true);
+			for (auto& node : query.parent_nodes)
+			{
+				add_node(node, false);
+			}
+			for (auto& node : query.child_nodes)
+			{
+				add_node(node, false);
+			}
 		}
 
 		return result;
@@ -573,7 +569,6 @@ namespace UEBabyPram::InsightFilter
 		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
 		{
 			auto const& query = queries[query_index];
-			assert(query.nodes.size() == 1);
 
 			// A query which carries no thread condition counts every thread, and a query which carries no
 			// time range counts every occurrence, so the two conditions only filter the queries which
@@ -595,7 +590,7 @@ namespace UEBabyPram::InsightFilter
 				continue;
 			}
 
-			auto const& main_node = query.nodes.front();
+			auto const& main_node = query.node;
 			bool is_merged = IsMergedKind(main_node.kind);
 			ChainCache chain_cache;
 
@@ -637,9 +632,8 @@ namespace UEBabyPram::InsightFilter
 					visitor(EventMatch{
 						event_view,
 						query_index,
-						0,
 						is_merged,
-						std::span<ThreadCPUEventView::FindResult const>{ find_stack.data(), valid_size + 1 }
+						std::span<ThreadCPUEventView::FindResult const>{ find_stack.data(), valid_size }
 					});
 					return true;
 				}
@@ -654,11 +648,16 @@ namespace UEBabyPram::InsightFilter
 		// An element whose regular expression matched no event never matches, so a query which carries such an
 		// element can not match the tree at all. The element which matches any event carries no id, it is always
 		// resolvable.
-		auto is_resolvable = [](std::pmr::vector<ChainNode> const& nodes)
+		auto is_resolvable = [](ChainNode const& node)
+		{
+			return !node.matcher || !node.event_ids.empty();
+		};
+
+		auto is_chain_resolvable = [&](std::pmr::vector<ChainNode> const& nodes)
 		{
 			for (auto const& node : nodes)
 			{
-				if (node.matcher && node.event_ids.empty())
+				if (!is_resolvable(node))
 				{
 					return false;
 				}
@@ -666,9 +665,9 @@ namespace UEBabyPram::InsightFilter
 			return true;
 		};
 
-		return is_resolvable(query.nodes)
-			&& is_resolvable(query.parent_nodes)
-			&& is_resolvable(query.child_nodes);
+		return is_resolvable(query.node)
+			&& is_chain_resolvable(query.parent_nodes)
+			&& is_chain_resolvable(query.child_nodes);
 	}
 
 	std::optional<std::size_t> EventQueryMapping::FindMatchedQuery(ThreadCPUEventView event_scope) const
@@ -691,7 +690,6 @@ namespace UEBabyPram::InsightFilter
 		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
 		{
 			auto const& query = queries[query_index];
-			assert(query.nodes.size() == 1);
 
 			// A query which carries no thread condition counts every thread, and a query which carries no time range
 			// counts every occurrence, so the two conditions only filter the queries which carry them.

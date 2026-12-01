@@ -103,6 +103,13 @@ export namespace UEBabyPram::InsightFilter
 		std::unordered_map<std::size_t, std::u8string> event_names;
 		// The event names ordered by the highest Exclude Time, the order is built in AllAnalyzeDone().
 		std::pmr::vector<std::size_t> report_order;
+		// The occurrences of the current stack tree which an outer match may still replace: the merged element keeps
+		// every match here until the tree ends, a non-merged element keeps only the matches which carry a same-id
+		// ancestor.
+		std::pmr::vector<ThreadCPUEventView::EventView> candidate_occurrences;
+		// The occurrences of the current stack tree after the nested matches are collapsed, they are what the
+		// statistics are recorded from.
+		std::pmr::vector<ThreadCPUEventView::EventView> matched_occurrences;
 		std::size_t top_count = 50;
 	};
 }

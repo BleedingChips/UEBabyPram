@@ -439,34 +439,26 @@ namespace UEBabyPram::InsightFilter
 
 			std::vector<CapturedGroup> groups;
 
-			// The mapping reports the matches when they end, so the matches are collected and sorted by their
-			// beginning to get the call order back. A match which begins before the end of the last reported subtree
-			// is nested inside it and is already a part of that report; only the outermost matches are kept, which is
-			// what keeps a broad element like '%' from creating one group per event.
-			std::vector<ThreadCPUEventView::EventView> matches;
-			query_mapping.ForEachMatchedEvent(event_scope, [&matches](EventQueryMapping::EventMatch const& match)
+			// The mapping reports the matches when they end, so the matches of a subtree are the tail of the buffer
+			// when the event which contains them is reported: the nested matches are already a part of the subtree of
+			// the outer match, so they are popped and only the outermost matches are reported, which is what keeps a
+			// broad element like '%' from creating one group per event.
+			std::vector<ThreadCPUEventView::EventView> outermost_matches;
+			query_mapping.ForEachMatchedEvent(event_scope, [&outermost_matches](EventQueryMapping::EventMatch const& match)
 			{
-				matches.push_back(match.event_view);
+				while (
+					!outermost_matches.empty()
+					&& match.event_view.index_range.IsContainsOrEqual(outermost_matches.back().index_range)
+					)
+				{
+					outermost_matches.pop_back();
+				}
+
+				outermost_matches.push_back(match.event_view);
 			});
 
-			std::sort(
-				matches.begin(),
-				matches.end(),
-				[](ThreadCPUEventView::EventView const& left, ThreadCPUEventView::EventView const& right)
-				{
-					return left.index_range.Begin() < right.index_range.Begin();
-				}
-			);
-
-			std::size_t claimed_end = 0;
-			for (auto const& view : matches)
+			for (auto const& view : outermost_matches)
 			{
-				if (view.index_range.Begin() < claimed_end)
-				{
-					continue;
-				}
-				claimed_end = view.index_range.End();
-
 				auto& group = groups.emplace_back();
 				group.captured.push_back(view);
 			}

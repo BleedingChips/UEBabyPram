@@ -93,7 +93,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The command line guarantees one element, but a parser which is built without it still selects every event
 		// instead of dropping all of them.
-		if (query.chain.empty() || query.chain.front().matcher == nullptr)
+		if (query.chain.matcher == nullptr)
 		{
 			return true;
 		}
@@ -103,7 +103,7 @@ namespace UEBabyPram::InsightFilter
 			text.size()
 		};
 
-		return re2::RE2::FullMatch(utf8_text, *query.chain.front().matcher);
+		return re2::RE2::FullMatch(utf8_text, *query.chain.matcher);
 	}
 
 	void BookMarksParser::OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::u8string_view file_name, std::wstring_view format_string)

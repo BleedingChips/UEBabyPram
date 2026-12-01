@@ -99,14 +99,11 @@ namespace UEBabyPram::InsightFilter
 			return error;
 		}
 
-		for (auto const& element : query.chain)
+		// The chain of this parser is ignored, so only the element which matches every event is accepted: a regular
+		// expression would select less data than the caller wrote, and the chain would not be applied.
+		if (query.chain.matcher)
 		{
-			// The chain of this parser is ignored, so only the element which matches every event is accepted: a
-			// regular expression would select less data than the caller wrote, and the chain would not be applied.
-			if (element.matcher)
-			{
-				return u8"The chain of the context switch statistic query only accepts the '%' element: the chain is ignored by this parser, so a regular expression is not accepted";
-			}
+			return u8"The chain of the context switch statistic query only accepts the '%' element: the chain is ignored by this parser, so a regular expression is not accepted";
 		}
 		return {};
 	}
