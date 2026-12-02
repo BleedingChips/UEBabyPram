@@ -46,6 +46,9 @@ export namespace UEBabyPram::InsightFilter
 	//   - the time ranges of the top N (Config::top_count) longest occurrences, with the exclude time
 	//     of every one of them and its exclude time without the context switch time, which are merged
 	//     by name and completed in AllAnalyzeDone() when the context switch events are complete.
+	// The median, the standard deviation, the duration histogram and the counts of the occurrences inside one
+	// game frame are only collected when Config::detailed is set; a trace which does not need them does not pay
+	// for the stored durations and time ranges, and the report leaves them out.
 	struct EventStatisticParser : public Parser
 	{
 		struct Config
@@ -61,6 +64,11 @@ export namespace UEBabyPram::InsightFilter
 			// How many of the longest occurrences of every event name are kept as a time range,
 			// 0 for none.
 			std::size_t top_count = 5;
+			// Whether the detailed statistics are collected: the median and the standard deviation of the duration,
+			// the histogram of the duration and the counts of the occurrences inside one game frame. They are not
+			// collected by default, so a trace which only needs the count and the total time does not pay for them,
+			// and the report and the CSV file leave them out when they are not collected.
+			bool detailed = false;
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 			// How many buckets the histogram of the duration of the single occurrence carries, it is only built when the
 			// count of the occurrences of an event is greater than top_count, and the range from the shortest duration to
@@ -386,6 +394,8 @@ export namespace UEBabyPram::InsightFilter
 		std::size_t top_occurrence_buffer_limit = 5;
 		// The count of the buckets of the histogram of the duration of the single occurrence.
 		std::size_t duration_bucket_count = 5;
+		// Whether the detailed statistics are collected, see Config::detailed.
+		bool detailed = false;
 		// The path of the CSV file which the statistics are written into instead of the text report, it is
 		// described by Config::csv_path.
 		std::optional<std::filesystem::path> csv_path;

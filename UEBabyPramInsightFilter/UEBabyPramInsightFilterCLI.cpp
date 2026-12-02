@@ -83,9 +83,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       Report the location of every event whose whole name is matched, -mlc limits the count.
 
   -es, --event_stat <query>
-      The statistics of the chain element: the count, the total, the mean and the median duration,
-      the top occurrences (-tx) and their duration histogram (-dbc). The query may be given more
-      than once, and every query keeps its own statistics.
+      The statistics of the chain element: the count, the total, the mean and the top occurrences
+      (-tx). The detailed fields (the median and the standard deviation of the duration, the
+      duration histogram and the counts of the occurrences inside one game frame) are only
+      collected with -esd, and -dbc sets the bucket count of the histogram. The query may be given
+      more than once, and every query keeps its own statistics.
 
   -ex, --exclude_stat <query>
       The event names whose highest Exclude Time is the largest, -xt limits how many names are
@@ -163,6 +165,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -mlc, --max_location_count <count>
                                How many event locations -r reports, 0 for no limit, default is 256.
   -tx, --top_count <count>     How many occurrences -es reports in its top list, default is 5.
+  -esd, --event_stat_detailed  Collect the detailed -es statistics: the median and the standard
+                               deviation of the duration, the duration histogram and the counts of
+                               the occurrences inside one game frame. Off by default.
   -dbc, --duration_bucket_count <count>
                                How many buckets the duration histogram of -es carries, default is 5.
   -mvc, --max_view_count <count>
@@ -955,6 +960,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -dbc --duration_bucket_count, use -h for detailed help">();
 					return -1;
 				}
+			}
+			else if (argv_string == "-esd" || argv_string == "--event_stat_detailed")
+			{
+				// The detailed statistics are off by default, the flag only turns them on.
+				statistic_config.detailed = true;
 			}
 			else if (argv_string == "-csv" || argv_string == "--csv")
 			{

@@ -52,6 +52,7 @@ namespace UEBabyPram::InsightFilter
 		, top_count(in_config.top_count)
 		, top_occurrence_buffer_limit(GetTopNBufferLimit(in_config.top_count))
 		, duration_bucket_count(in_config.duration_bucket_count)
+		, detailed(in_config.detailed)
 		, csv_path(std::move(in_config.csv_path))
 	{
 		// The queries are built and checked by the creator of the config, so the parser only takes the
@@ -460,8 +461,14 @@ namespace UEBabyPram::InsightFilter
 		++record.count;
 		record.total_duration += duration;
 		record.total_exclude_time += exclude_time;
-		record.durations.push_back(duration);
-		record.occurrence_time_ranges.push_back(event_view.time_range);
+		if (detailed)
+		{
+			// The durations and the time ranges are only collected for the detailed statistics: the median and the
+			// standard deviation are built from the durations, and the game frame statistics are built from the time
+			// ranges, so a non-detailed analysis does not pay for them.
+			record.durations.push_back(duration);
+			record.occurrence_time_ranges.push_back(event_view.time_range);
+		}
 
 		if (top_count == 0)
 		{
@@ -619,38 +626,43 @@ namespace UEBabyPram::InsightFilter
 				);
 			}
 
-			// The median and the standard deviation are computed from the duration of the single
-			// occurrence, so the durations are sorted first.
-			std::sort(statistic.durations.begin(), statistic.durations.end());
-
-			// The median is the middle duration for an odd count, and the mean of the two middle
-			// durations for an even count.
-			std::size_t middle_index = statistic.count / 2;
-			if ((statistic.count % 2) != 0)
+			// The median, the standard deviation, the game frame statistics and the histogram are only collected in the
+			// detailed mode: the durations and the time ranges of the occurrences are not stored otherwise.
+			if (detailed)
 			{
-				statistic.median_duration = statistic.durations[middle_index];
-			}
-			else {
-				statistic.median_duration = (statistic.durations[middle_index - 1] + statistic.durations[middle_index]) / 2.0;
-			}
+				// The median and the standard deviation are computed from the duration of the single
+				// occurrence, so the durations are sorted first.
+				std::sort(statistic.durations.begin(), statistic.durations.end());
 
-			// The standard deviation is the square root of the variance of the durations, the two
-			// pass form keeps the precision, the mean is taken from the total which is accumulated.
-			DurationSec mean_duration = statistic.total_duration / static_cast<double>(statistic.count);
-			double square_distance = 0.0;
-			for (auto const& duration : statistic.durations)
-			{
-				double distance = (duration - mean_duration).count();
-				square_distance += distance * distance;
+				// The median is the middle duration for an odd count, and the mean of the two middle
+				// durations for an even count.
+				std::size_t middle_index = statistic.count / 2;
+				if ((statistic.count % 2) != 0)
+				{
+					statistic.median_duration = statistic.durations[middle_index];
+				}
+				else {
+					statistic.median_duration = (statistic.durations[middle_index - 1] + statistic.durations[middle_index]) / 2.0;
+				}
+
+				// The standard deviation is the square root of the variance of the durations, the two
+				// pass form keeps the precision, the mean is taken from the total which is accumulated.
+				DurationSec mean_duration = statistic.total_duration / static_cast<double>(statistic.count);
+				double square_distance = 0.0;
+				for (auto const& duration : statistic.durations)
+				{
+					double distance = (duration - mean_duration).count();
+					square_distance += distance * distance;
+				}
+				statistic.duration_standard_deviation = DurationSec{ std::sqrt(square_distance / static_cast<double>(statistic.count)) };
+
+				// The statistics which are merged by the count of the occurrences inside one game frame are built now,
+				// when the frames are complete, and the game frame in which the event took the most time is found as well.
+				BuildFrameStatistic(statistic);
+
+				// The histogram of the duration of the single occurrence is built from the sorted durations as well.
+				BuildDurationDistribution(statistic);
 			}
-			statistic.duration_standard_deviation = DurationSec{ std::sqrt(square_distance / static_cast<double>(statistic.count)) };
-
-			// The statistics which are merged by the count of the occurrences inside one game frame are built now, when
-			// the frames are complete, and the game frame in which the event took the most time is found as well.
-			BuildFrameStatistic(statistic);
-
-			// The histogram of the duration of the single occurrence is built from the sorted durations as well.
-			BuildDurationDistribution(statistic);
 
 			// The context switch events are complete now, so the time which the thread spent out of
 			// the CPU in the whole time range of the occurrence is kept as the context switch time of
@@ -859,31 +871,60 @@ namespace UEBabyPram::InsightFilter
 
 		if (statistic.is_merged)
 		{
-			OutputLog<L"            Regex:<{:}>, Merged Event(s):<{}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
-				printer,
-				event_name,
-				statistic.event_ids.size(),
-				statistic.count,
-				statistic.total_duration.count() * 1000.0,
-				mean_duration,
-				statistic.median_duration.count() * 1000.0,
-				statistic.duration_standard_deviation.count() * 1000.0,
-				statistic.total_exclude_time.count() * 1000.0,
-				mean_exclude_time
-			);
+			if (detailed)
+			{
+				OutputLog<L"            Regex:<{:}>, Merged Event(s):<{}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+					printer,
+					event_name,
+					statistic.event_ids.size(),
+					statistic.count,
+					statistic.total_duration.count() * 1000.0,
+					mean_duration,
+					statistic.median_duration.count() * 1000.0,
+					statistic.duration_standard_deviation.count() * 1000.0,
+					statistic.total_exclude_time.count() * 1000.0,
+					mean_exclude_time
+				);
+			}
+			else {
+				OutputLog<L"            Regex:<{:}>, Merged Event(s):<{}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+					printer,
+					event_name,
+					statistic.event_ids.size(),
+					statistic.count,
+					statistic.total_duration.count() * 1000.0,
+					mean_duration,
+					statistic.total_exclude_time.count() * 1000.0,
+					mean_exclude_time
+				);
+			}
 		}
 		else {
-			OutputLog<L"            Name:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
-				printer,
-				event_name,
-				statistic.count,
-				statistic.total_duration.count() * 1000.0,
-				mean_duration,
-				statistic.median_duration.count() * 1000.0,
-				statistic.duration_standard_deviation.count() * 1000.0,
-				statistic.total_exclude_time.count() * 1000.0,
-				mean_exclude_time
-			);
+			if (detailed)
+			{
+				OutputLog<L"            Name:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+					printer,
+					event_name,
+					statistic.count,
+					statistic.total_duration.count() * 1000.0,
+					mean_duration,
+					statistic.median_duration.count() * 1000.0,
+					statistic.duration_standard_deviation.count() * 1000.0,
+					statistic.total_exclude_time.count() * 1000.0,
+					mean_exclude_time
+				);
+			}
+			else {
+				OutputLog<L"            Name:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+					printer,
+					event_name,
+					statistic.count,
+					statistic.total_duration.count() * 1000.0,
+					mean_duration,
+					statistic.total_exclude_time.count() * 1000.0,
+					mean_exclude_time
+				);
+			}
 		}
 		if (statistic.top_occurrences.empty())
 		{
@@ -925,7 +966,7 @@ namespace UEBabyPram::InsightFilter
 		// The statistics which are merged by the count of the occurrences inside one game frame: every count keeps how
 		// many game frames carry it, the mean of the time which the event took inside those frames, and the frame of that
 		// count in which the event took the most time.
-		if (!statistic.frame_count_statistics.empty())
+		if (detailed && !statistic.frame_count_statistics.empty())
 		{
 			OutputLog<L"                GameFrame Statistics:">(printer);
 
@@ -947,7 +988,7 @@ namespace UEBabyPram::InsightFilter
 
 		// The histogram of the duration of the single occurrence: the range of every bucket and the share of the
 		// occurrences which fell into it.
-		if (!statistic.duration_distribution.empty())
+		if (detailed && !statistic.duration_distribution.empty())
 		{
 			OutputLog<L"                Duration Distribution <{}> Bucket(s):">(printer, statistic.duration_distribution.size());
 
@@ -1091,8 +1132,11 @@ namespace UEBabyPram::InsightFilter
 		row.Text(u8"OccurrenceCount");
 		row.Text(u8"TotalD_ms");
 		row.Text(u8"MeanD_ms");
-		row.Text(u8"MedianD_ms");
-		row.Text(u8"StdD_ms");
+		if (detailed)
+		{
+			row.Text(u8"MedianD_ms");
+			row.Text(u8"StdD_ms");
+		}
 		row.Text(u8"TotalE_ms");
 		row.Text(u8"MeanE_ms");
 		row.Text(u8"Query");
@@ -1141,8 +1185,11 @@ namespace UEBabyPram::InsightFilter
 				row.Integer(statistic->count);
 				row.Milliseconds(statistic->total_duration);
 				row.Milliseconds(statistic->total_duration / static_cast<double>(statistic->count));
-				row.Milliseconds(statistic->median_duration);
-				row.Milliseconds(statistic->duration_standard_deviation);
+				if (detailed)
+				{
+					row.Milliseconds(statistic->median_duration);
+					row.Milliseconds(statistic->duration_standard_deviation);
+				}
 				row.Milliseconds(statistic->total_exclude_time);
 				row.Milliseconds(statistic->total_exclude_time / static_cast<double>(statistic->count));
 				row.Text(encoded_query_text);
