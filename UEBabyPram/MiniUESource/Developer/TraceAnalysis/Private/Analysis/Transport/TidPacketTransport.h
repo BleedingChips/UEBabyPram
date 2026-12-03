@@ -45,7 +45,7 @@ protected:
 	uint64					LastPacketSerial = 0;
 #endif
 
-private:
+protected:
 	struct FThreadStream
 	{
 		FStreamBuffer		Buffer;
@@ -59,7 +59,7 @@ private:
 		ReadError
 	};
 
-	EReadPacketResult		ReadPacket();
+	virtual EReadPacketResult		ReadPacket();
 	FThreadStream*			FindOrAddThread(uint32 ThreadId, bool bAddIfNotFound);
 	void					DebugUpdate();
 
