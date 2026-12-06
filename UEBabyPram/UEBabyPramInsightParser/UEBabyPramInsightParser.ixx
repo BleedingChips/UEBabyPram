@@ -743,6 +743,13 @@ export namespace UEBabyPram::InsightParser
 		std::size_t GetMemoryTagValues(std::span<MemoryTagId const> requires_memory_tag_ids, std::span<int64> value_in_byte) const;
 	};
 
+	struct ParserInterface;
+
+	struct ContextWrapperInterface : private BaseContextWrapper
+	{
+		friend void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser, ContextWrapperInterface& Wrapper);
+	};
+
 	struct ParserInterface : private BaseParser
 	{
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override { return false; }
@@ -886,15 +893,15 @@ export namespace UEBabyPram::InsightParser
 		std::vector<EventID> frame_event_id;
 
 		//virtual void AddThread(uint32 thread_id, char const* thread_name);
-		friend void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser);
+		friend void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser, ContextWrapperInterface& Wrapper);
 	};
 
-	void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser)
+	void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser, ContextWrapperInterface& Wrapper)
 	{
 		// The resource is already a wrapper of the document reader, so it is given to the engine as it is: a
 		// caller which has to observe the reads of the input, ex: to report their progress, passes a subclass
 		// of DcomentWrapper which overrides Read().
-		ExecuteParser(Resource, static_cast<BaseParser&>(Parser));
+		ExecuteParser(Resource, static_cast<BaseParser&>(Parser), static_cast<BaseContextWrapper&>(Wrapper));
 	}
 }
 

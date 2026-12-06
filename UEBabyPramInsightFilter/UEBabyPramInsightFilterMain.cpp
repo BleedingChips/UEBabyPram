@@ -14,12 +14,47 @@ namespace
 	// than it was asked for. The progress goes to the terminal, never into the report file.
 	struct ProgressDocumentWrapper : public UEBabyPram::InsightParser::DcomentWrapper
 	{
-		ProgressDocumentWrapper(Potato::Document::DocumentReader& reader)
-			: DcomentWrapper(reader) {}
+		
 
 		virtual std::int32_t Read(void* out_data, std::uint32_t byte_size) override
 		{
-			std::int32_t read_size = DcomentWrapper::Read(out_data, byte_size);
+
+			std::size_t read_size = 0;
+			bool need_continue = true;
+			while (read_size < byte_size && need_continue)
+			{
+				{
+					std::size_t required_min = std::min(reading_span.size(), byte_size - read_size);
+					if (required_min != 0)
+					{
+						std::copy(
+							reading_span.data(),
+							reading_span.data() + required_min,
+							static_cast<std::byte*>(out_data)
+						);
+						read_size += required_min;
+						out_data = static_cast<std::byte*>(out_data) + required_min;
+						reading_span = reading_span.subspan(required_min);
+					}
+					if (reading_span.empty() && reading_finished)
+					{
+						need_continue = false;
+						break;
+					}
+				}
+				if (read_size < byte_size)
+				{
+					std::lock_guard lg(writing_state_mutex);
+					if (writed_space != 0)
+					{
+						reading_span = std::span(buffer_for_writting, buffer_size).subspan(0, writed_space);
+						std::swap(buffer_for_writting, buffer_for_reading);
+						writed_space = 0;
+					}
+					reading_finished = writed_finished;
+				}
+				std::this_thread::yield();
+			}
 
 			if (read_size > 0)
 			{
@@ -49,8 +84,38 @@ namespace
 			return read_size;
 		}
 
+		bool FlushBuffer()
+		{
+			if (writing_state_mutex.try_lock())
+			{
+				std::lock_guard lg(writing_state_mutex, std::adopt_lock);
+				if (writed_space == 0 && !writed_finished)
+				{
+					writed_space = reader.Read(std::span(buffer_for_writting, buffer_size));
+					if (writed_space == 0)
+					{
+						writed_finished = true;
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
 		// The byte count which one progress line is printed for, 1 GiB.
 		static constexpr std::size_t progress_byte_step = 1024ull * 1024ull * 1024ull;
+
+		static constexpr std::size_t buffer_size = 1024ull * 1024ull * 200;
+
+		std::span<std::byte> reading_span;
+		bool reading_finished = false;
+		std::byte* buffer_for_reading = nullptr;
+		
+
+		std::mutex writing_state_mutex;
+		std::size_t writed_space = 0;
+		bool writed_finished = false;
+		std::byte* buffer_for_writting = nullptr;
 
 		// The bytes of the whole input which is read so far.
 		std::size_t total_byte_count = 0;
@@ -59,6 +124,20 @@ namespace
 		// Whether the end of the input has been reported, it keeps the reads which follow the end of the
 		// input from reporting it again.
 		bool read_complete = false;
+
+		ProgressDocumentWrapper(Potato::Document::DocumentReader& reader)
+			: DcomentWrapper(reader) {
+			buffer_for_reading = new std::byte[buffer_size];
+			buffer_for_writting = new std::byte[buffer_size];
+		}
+		~ProgressDocumentWrapper()
+		{
+			delete[](buffer_for_reading);
+			buffer_for_reading = nullptr;
+			delete[](buffer_for_writting);
+			buffer_for_writting = nullptr;
+
+		}
 	};
 
 	// The printer which writes every message of the parsers into the report file, so the report of a parser is
@@ -120,7 +199,41 @@ namespace
 
 		Potato::Document::DocumentWriter& writer;
 	};
+
+
+	struct ThreadContextWrapper : public UEBabyPram::InsightParser::ContextWrapperInterface
+	{
+		ThreadContextWrapper(Potato::Task::Context& context_ref) : context_ref(context_ref) {}
+		virtual void AddAsyncFuntion(UEBabyPram::InsightParser::AsyncFunctionT funct, void* object) override {
+			if (funct != nullptr)
+			{
+				auto node = context_ref.CreateLambdaNodeWithSelf([funct, object](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self) {
+					if (funct != nullptr && object != nullptr)
+					{
+						auto result = (*funct)(object);
+						if (result)
+						{
+							context.Commit(self, param);
+						}
+					}
+					});
+				context_ref.Commit(*node);
+			}
+		}
+		virtual void StartAsync() override
+		{
+			//context_ref.CreateThreads(1);
+		}
+		virtual void FlushAndEndAsync() override
+		{
+			//context_ref.ExecuteContextThreadUntilNoExistTask();
+		}
+		Potato::Task::Context& context_ref;
+	};
+
 }
+
+
 
 int main(int argc, char* argv[])
 {
@@ -152,8 +265,28 @@ int main(int argc, char* argv[])
 	Potato::Log::Log<L"Start With UTrace File <{}>">(setting.insight_path.generic_wstring());
 
 	Potato::Document::DocumentReader Reader(setting.insight_path);
+
+	Potato::Task::Context context;
+
+	ThreadContextWrapper wrapper(context);
+
 	ProgressDocumentWrapper Input(Reader);
-	UEBabyPram::InsightParser::ExecuteParser(Input, *setting.parser);
+
+	auto reader_node = context.CreateLambdaNodeWithSelf([InputPtr = &Input](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+		{
+			if (InputPtr->FlushBuffer())
+			{
+				context.Commit(self, param);
+			}
+		}
+	);
+
+	context.Commit(*reader_node);
+
+	context.CreateThreads(1);
+
+
+	UEBabyPram::InsightParser::ExecuteParser(Input, *setting.parser, wrapper);
 	// The report is written into the file which -o names, which is created and emptied, or into the file which -a
 	// names, which keeps its previous content, and into the standard output when neither of them is given.
 	// The parser reports whether the report is written, the report of -es which is a CSV file is the one which may

@@ -4,6 +4,7 @@
 
 #include "Containers/ContainersFwd.h"
 #include "Trace/Analysis.h"
+#include "Transport/TidPacketTransportContextWrapper.h"
 
 class FMessageLog;
 
@@ -17,12 +18,12 @@ class FStreamReader;
 class FAnalysisEngine
 {
 public:
-						FAnalysisEngine(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage);
+						FAnalysisEngine(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage, FEnginContextWrapper& context_wrapper);
 						~FAnalysisEngine();
 	void				Begin();
 	void				End();
 	bool				OnData(FStreamReader& Reader);
-
+	FEngineContextWrapperAsyncFunctionT GetAsyncFunction();
 private:
 	class FImpl;
 						FAnalysisEngine(const FAnalysisEngine&) = delete;

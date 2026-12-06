@@ -19,7 +19,18 @@
 namespace UEBabyPram::InsightParser
 {
 
-	void ExecuteParser(DataResourceInterface& resource, BaseParser& parser)
+	struct BaseContextWrapperWrapper : public UE::Trace::FEnginContextWrapper
+	{
+		BaseContextWrapperWrapper(BaseContextWrapper& Wrapper) : Wrapper(Wrapper) {}
+		BaseContextWrapper& Wrapper;
+		virtual void SetAsyncThread(UE::Trace::FEngineContextWrapperAsyncFunctionT Function, void* Object)
+		{
+			Wrapper.AddAsyncFuntion(Function, Object);
+		}
+	};
+
+
+	void ExecuteParser(DataResourceInterface& resource, BaseParser& parser, BaseContextWrapper& context_wrapper)
 	{
 
 		AnalysisContext ana_context{};
@@ -39,9 +50,14 @@ namespace UEBabyPram::InsightParser
 
 		TArray<UE::Trace::IAnalyzer*> List = { &cpu_analyzer, &platform_event_analyzer, &memory_analyze, &bool_mark_analyze };
 		UE::Trace::FMessageDelegate Delegate;
-		UE::Trace::FAnalysisEngine engine{ std::move(List), std::move(Delegate) };
+
+		BaseContextWrapperWrapper Wrapper{ context_wrapper };
+
+		UE::Trace::FAnalysisEngine engine{ std::move(List), std::move(Delegate), Wrapper };
 
 		engine.Begin();
+
+		context_wrapper.StartAsync();
 
 		UE::Trace::FStreamBuffer Buffer(4 << 20);
 		while (true)
@@ -59,9 +75,17 @@ namespace UEBabyPram::InsightParser
 
 			if (!engine.OnData(Buffer))
 			{
+				do {
+					Buffer.Advance(Buffer.GetRemaining());
+				} while (Buffer.Fill([&](uint8* Out, uint32 Size)
+					{
+						return resource.Read(Out, Size);
+					}) != 0);
 				break;
 			}
 		}
+
+		context_wrapper.FlushAndEndAsync();
 
 		engine.End();
 

@@ -70,7 +70,16 @@ namespace UEBabyPram::InsightParser
 		virtual void AllAnalyzeDone() {};
 	};
 
-	void ExecuteParser(DataResourceInterface& resource, BaseParser& parser);
+	using AsyncFunctionT = bool(*)(void*);
+
+	struct BaseContextWrapper
+	{
+		virtual void AddAsyncFuntion(AsyncFunctionT func, void* object) = 0;
+		virtual void StartAsync() = 0;
+		virtual void FlushAndEndAsync() = 0;
+	};
+
+	void ExecuteParser(DataResourceInterface& resource, BaseParser& parser, BaseContextWrapper& context_wrapper);
 }
 
 

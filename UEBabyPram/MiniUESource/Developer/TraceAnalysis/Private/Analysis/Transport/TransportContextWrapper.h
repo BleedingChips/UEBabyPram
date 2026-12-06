@@ -4,9 +4,12 @@
 
 namespace UE {
 	namespace Trace {
+
+		using FEngineContextWrapperAsyncFunctionT = bool(*)(void*);
+
 		struct FEnginContextWrapper
 		{
-			virtual void SetAsyncThread(void(*AsyncThread)(void*), void* Object) = 0;
+			virtual void SetAsyncThread(FEngineContextWrapperAsyncFunctionT Function, void* Object) = 0;
 		};
 	}
 }

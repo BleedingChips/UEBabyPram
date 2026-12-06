@@ -2490,7 +2490,7 @@ void FAnalysisBridge::DebugLogLeaveScopeBEvent(uint32 Uid, uint64 BaseAbsoluteTi
 // {{{1 machine ----------------------------------------------------------------
 
 ////////////////////////////////////////////////////////////////////////////////
-class FAnalysisMachine : public FEnginContextWrapper
+class FAnalysisMachine
 {
 public:
 	enum class EStatus
@@ -2508,6 +2508,7 @@ public:
 		FAnalysisMachine&	Machine;
 		FAnalysisBridge&	Bridge;
 		FMessageDelegate&	OnMessage;
+		FEnginContextWrapper& ContextWrapper;
 
 		inline void EmitMessage(EAnalysisMessageSeverity Severity, FStringView Message) const
 		{
@@ -2535,17 +2536,17 @@ public:
 		virtual void		ExitStage(const FMachineContext& Context) {};
 	};
 
-							FAnalysisMachine(FAnalysisBridge& InBridge, FMessageDelegate&& InMessage);
+							FAnalysisMachine(FAnalysisBridge& InBridge, FMessageDelegate&& InMessage, FEnginContextWrapper& ContextWrapper);
 							~FAnalysisMachine();
 	EStatus					OnData(FStreamReader& Reader);
 	void					Transition();
 	template <class StageType, typename... ArgsType>
 	StageType*				QueueStage(ArgsType... Args);
-	virtual void SetAsyncThread(void(*AsyncThread)(void*), void* Object) {}
 
 private:
 	void					CleanUp();
 	FAnalysisBridge&		Bridge;
+	FEnginContextWrapper& ContextWrapper;
 	FStage*					ActiveStage = nullptr;
 	TArray<FStage*>			StageQueue;
 	TArray<FStage*>			DeadStages;
@@ -2553,9 +2554,10 @@ private:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
-FAnalysisMachine::FAnalysisMachine(FAnalysisBridge& InBridge, FMessageDelegate&& InMessage)
+FAnalysisMachine::FAnalysisMachine(FAnalysisBridge& InBridge, FMessageDelegate&& InMessage, FEnginContextWrapper& ContextWrapper)
 : Bridge(InBridge)
 , OnMessage(InMessage)
+, ContextWrapper(ContextWrapper)
 {
 }
 
@@ -2589,7 +2591,7 @@ void FAnalysisMachine::Transition()
 {
 	if (ActiveStage != nullptr)
 	{
-		const FMachineContext Context = { *this, Bridge, OnMessage };
+		const FMachineContext Context = { *this, Bridge, OnMessage, ContextWrapper };
 		ActiveStage->ExitStage(Context);
 
 		DeadStages.Add(ActiveStage);
@@ -2599,7 +2601,7 @@ void FAnalysisMachine::Transition()
 
 	if (ActiveStage != nullptr)
 	{
-		const FMachineContext Context = { *this, Bridge, OnMessage };
+		const FMachineContext Context = { *this, Bridge, OnMessage, ContextWrapper };
 		ActiveStage->EnterStage(Context);
 	}
 }
@@ -2607,7 +2609,7 @@ void FAnalysisMachine::Transition()
 ////////////////////////////////////////////////////////////////////////////////
 FAnalysisMachine::EStatus FAnalysisMachine::OnData(FStreamReader& Reader)
 {
-	const FMachineContext Context = { *this, Bridge, OnMessage };
+	const FMachineContext Context = { *this, Bridge, OnMessage, ContextWrapper };
 	EStatus Ret;
 	do
 	{
@@ -5166,8 +5168,8 @@ FEstablishTransportStage::EStatus FEstablishTransportStage::OnData(
 	{
 	case ETransport::Raw:			Transport = new FTransport(); break;
 	case ETransport::Packet:		Transport = new FPacketTransport(); break;
-	case ETransport::TidPacket:		Transport = new FTidPacketTransportContextWrapper(const_cast<FAnalysisMachine&>(Context.Machine)); break;
-	case ETransport::TidPacketSync:	Transport = new FTidPacketTransportSyncContextWrapper(const_cast<FAnalysisMachine&>(Context.Machine)); break;
+	case ETransport::TidPacket:		Transport = new FTidPacketTransportContextWrapper(Context.ContextWrapper); break;
+	case ETransport::TidPacketSync:	Transport = new FTidPacketTransportSyncContextWrapper(Context.ContextWrapper); break;
 	default:
 		{
 			UE_TRACE_ANALYSIS_DEBUG_LOG("Error: Invalid transport version %u", TransportVersion);
@@ -5369,7 +5371,7 @@ FMagicStage::EStatus FMagicStage::OnData(
 class FAnalysisEngine::FImpl
 {
 public:
-						FImpl(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage);
+						FImpl(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage, FEnginContextWrapper& ContextWrapper);
 	void				Begin();
 	void				End();
 	bool				OnData(FStreamReader& Reader);
@@ -5378,9 +5380,9 @@ public:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
-FAnalysisEngine::FImpl::FImpl(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage)
+FAnalysisEngine::FImpl::FImpl(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage, FEnginContextWrapper& ContextWrapper)
 : Bridge(Forward<TArray<IAnalyzer*>>(Analyzers))
-, Machine(Bridge, Forward<FMessageDelegate>(InMessage))
+, Machine(Bridge, Forward<FMessageDelegate>(InMessage), ContextWrapper)
 {
 }
 
@@ -5512,8 +5514,8 @@ bool FAnalysisEngine::FImpl::OnData(FStreamReader& Reader)
 
 
 ////////////////////////////////////////////////////////////////////////////////
-FAnalysisEngine::FAnalysisEngine(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage)
-: Impl(new FImpl(Forward<TArray<IAnalyzer*>>(Analyzers), Forward<FMessageDelegate>(InMessage)))
+FAnalysisEngine::FAnalysisEngine(TArray<IAnalyzer*>&& Analyzers, FMessageDelegate&& InMessage, FEnginContextWrapper& context_wrapper)
+: Impl(new FImpl(Forward<TArray<IAnalyzer*>>(Analyzers), Forward<FMessageDelegate>(InMessage), context_wrapper))
 {
 }
 
