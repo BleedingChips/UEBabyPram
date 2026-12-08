@@ -21,7 +21,6 @@
 #include "Transport/PacketTransport.h"
 #include "Transport/TidPacketTransport.h"
 #include "Transport/Transport.h"
-#include "Transport/TidPacketTransportContextWrapper.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogTraceAnalysis, Log, All)
 
@@ -5168,8 +5167,8 @@ FEstablishTransportStage::EStatus FEstablishTransportStage::OnData(
 	{
 	case ETransport::Raw:			Transport = new FTransport(); break;
 	case ETransport::Packet:		Transport = new FPacketTransport(); break;
-	case ETransport::TidPacket:		Transport = new FTidPacketTransportContextWrapper(Context.ContextWrapper); break;
-	case ETransport::TidPacketSync:	Transport = new FTidPacketTransportSyncContextWrapper(Context.ContextWrapper); break;
+	case ETransport::TidPacket:		Transport = new FTidPacketTransport(); break;
+	case ETransport::TidPacketSync:	Transport = new FTidPacketTransportSync(); break;
 	default:
 		{
 			UE_TRACE_ANALYSIS_DEBUG_LOG("Error: Invalid transport version %u", TransportVersion);

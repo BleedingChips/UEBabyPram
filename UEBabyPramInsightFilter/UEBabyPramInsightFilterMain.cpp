@@ -226,7 +226,9 @@ namespace
 		}
 		virtual void FlushAndEndAsync() override
 		{
-			//context_ref.ExecuteContextThreadUntilNoExistTask();
+			context_ref.MarkTerminalSignal(true);
+			context_ref.ExecuteContextThreadUntilNoExistTask();
+			context_ref.MarkTerminalSignal(false);
 		}
 		Potato::Task::Context& context_ref;
 	};

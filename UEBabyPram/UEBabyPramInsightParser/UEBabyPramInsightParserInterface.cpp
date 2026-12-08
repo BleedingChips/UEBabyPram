@@ -75,12 +75,6 @@ namespace UEBabyPram::InsightParser
 
 			if (!engine.OnData(Buffer))
 			{
-				do {
-					Buffer.Advance(Buffer.GetRemaining());
-				} while (Buffer.Fill([&](uint8* Out, uint32 Size)
-					{
-						return resource.Read(Out, Size);
-					}) != 0);
 				break;
 			}
 		}

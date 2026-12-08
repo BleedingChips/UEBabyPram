@@ -4,7 +4,7 @@
 
 #include "Containers/ContainersFwd.h"
 #include "Trace/Analysis.h"
-#include "Transport/TidPacketTransportContextWrapper.h"
+#include "Transport/TransportContextWrapper.h"
 
 class FMessageLog;
 
