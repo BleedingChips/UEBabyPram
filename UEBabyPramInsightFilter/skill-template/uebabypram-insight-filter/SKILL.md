@@ -107,7 +107,7 @@ Top ExcludeTime In Longgest Frame / In Top <mrf> Frames
 
 ```
 Name:<X>, Count:<?>, Total D:<?>, Mean D:<?>, Total E:<?>, Mean E:<?>
-<0..N> TName:<线程>, D:<?>, E:<?>, ENCS:<?>, CS:<?>, TR: [b, e]
+<0..N> TName:<线程>, D:<?>, E:<?>, CS:<?>, TR: [b, e]
 ```
 
 `D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx 1` 只留最长一次出现。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。默认不统计中位数、标准差、直方图与按帧调用次数；需要这些时加 `-esd`，此时统计行会多出 `Median D`/`Std D`，并打印 `GameFrame Statistics` 与 `Duration Distribution`。

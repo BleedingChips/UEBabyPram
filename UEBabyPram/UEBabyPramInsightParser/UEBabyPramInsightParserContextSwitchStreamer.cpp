@@ -232,10 +232,35 @@ namespace UEBabyPram::InsightParser
 		DurationSec active_time = DurationSec::zero();
 		std::size_t switch_count = 0;
 
-		// The blocks are collected in the order of the stream, so the events are visited once, and the part of an
-		// event which is inside the range is the time which the thread really spent on the CPU in the range.
-		for (auto& block : blocks)
+		// The blocks are collected in the order of the stream. A listener which collects many blocks finds the first
+		// block which can carry time of the range by a binary search, a listener which collects only a few of them is
+		// walked linearly, which is cheaper than the search.
+		auto block_begin = blocks.begin();
+		if (blocks.size() >= 16)
 		{
+			block_begin = std::lower_bound(
+				blocks.begin(),
+				blocks.end(),
+				time_range.Begin(),
+				[](std::shared_ptr<EventBlock const> const& block, DurationSec begin)
+				{
+					// The first block whose end is not before the beginning of the range can carry time of the range.
+					return block->time_range.End() < begin;
+				}
+			);
+		}
+
+		for (auto block_ite = block_begin; block_ite != blocks.end(); ++block_ite)
+		{
+			auto const& block = *block_ite;
+
+			// The blocks are ordered, so a block which begins after the range ends makes every block which follows
+			// begin after the range as well.
+			if (block->time_range.Begin() > time_range.End())
+			{
+				break;
+			}
+
 			// A block which is entirely out of the range carries no event of the range, so it is skipped.
 			if (block->time_range.IsDisjoint(time_range))
 			{

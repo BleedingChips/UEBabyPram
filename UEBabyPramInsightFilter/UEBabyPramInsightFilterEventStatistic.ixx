@@ -97,11 +97,6 @@ export namespace UEBabyPram::InsightFilter
 			// which is the context switch time of the occurrence. It is built in AllAnalyzeDone(), when
 			// the context switch events are complete.
 			DurationSec context_switch_time = DurationSec::zero();
-			// The exclude time without the time which the thread was switched out of the CPU in the
-			// whole time range of the occurrence. It is initialized to the exclude time, and the time
-			// out of the CPU is removed in AllAnalyzeDone(), when the context switch events are
-			// complete.
-			DurationSec exclude_time_without_context_switch = DurationSec::zero();
 			// The thread which the occurrence happened on. The id is kept instead of the name, the
 			// name is resolved from the thread info in PrintToLog, so the occurrence does not have
 			// to own a copy of the name.
@@ -362,6 +357,14 @@ export namespace UEBabyPram::InsightFilter
 		// The query system which is built from Config::queries, the ids of the events are resolved
 		// into it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
+		// Whether the listener of the context switch events is shared by the stack trees of one thread: it is set when
+		// a query carries an element which matches every event and carries no time condition, so every stack tree of
+		// the thread is counted and one listener which covers the whole trace is enough for all of them.
+		bool share_context_switch_listener_by_thread = false;
+		// The listener of every thread which is shared by its stack trees, keyed by the thread id. The listener covers
+		// the whole trace, so the context switch events of the thread are collected once instead of once per tree. It
+		// is only used when share_context_switch_listener_by_thread is set.
+		std::map<ThreadID, std::shared_ptr<ContextSwitchStreamer::Listener>> thread_context_switch_listeners;
 		// The accumulated timing of every event name of every chain element, keyed by the query and the name, or by
 		// the query of a merged element. The ids which carry the same name share one record, so the records are the
 		// statistics which the report prints after AllAnalyzeDone().

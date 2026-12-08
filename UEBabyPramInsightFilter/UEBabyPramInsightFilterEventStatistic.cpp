@@ -60,6 +60,18 @@ namespace UEBabyPram::InsightFilter
 		auto queries = query_mapping.GetQueries();
 		assert(!queries.empty());
 
+		// A query which matches every event and carries no time condition counts every stack tree of every thread, so
+		// one listener of the whole trace per thread is enough for the context switch events: the listener does not
+		// have to be created for every tree with the time range of that tree.
+		for (auto const& query : queries)
+		{
+			if (query.node.matcher == nullptr && query.time_ranges.empty())
+			{
+				share_context_switch_listener_by_thread = true;
+				break;
+			}
+		}
+
 		// Every query carries one block map, and one merged record at most.
 		event_record_indices.reserve(queries.size());
 		for (std::size_t index = 0; index < queries.size(); ++index)
@@ -268,15 +280,34 @@ namespace UEBabyPram::InsightFilter
 
 		append_candidates();
 
-		// The listener of the context switch events of the stack tree is created once and shared by every
-		// occurrence of the tree, so the events of the thread are only collected once per tree. An occurrence
-		// reads the time which its thread spent out of the CPU from the blocks which the listener collected.
+		// The listener of the context switch events is created once for every thread when a query matches every event
+		// without a time condition, and once for every stack tree otherwise. It is shared by every occurrence of the
+		// listener's range, so the events of the thread are collected once instead of once per occurrence.
 		std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
 		if (top_count != 0 && !matched_occurrences.empty())
 		{
 			if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info)
 			{
-				if (auto tree_time_range = event_scope.GetTimeRange(); tree_time_range)
+				if (share_context_switch_listener_by_thread)
+				{
+					auto found = thread_context_switch_listeners.find(event_scope.thread_id);
+					if (found == thread_context_switch_listeners.end())
+					{
+						found = thread_context_switch_listeners.emplace(
+							event_scope.thread_id,
+							context_switch_streamer.AddListener(
+								thread_info->thread_system_id,
+								Potato::Misc::IndexSpan<DurationSec>{
+									DurationSec::zero(),
+									DurationSec{ std::numeric_limits<double>::max() }
+								}
+							)
+						).first;
+					}
+
+					context_switch_listener = found->second;
+				}
+				else if (auto tree_time_range = event_scope.GetTimeRange(); tree_time_range)
 				{
 					context_switch_listener = context_switch_streamer.AddListener(
 						thread_info->thread_system_id,
@@ -493,7 +524,6 @@ namespace UEBabyPram::InsightFilter
 		occurrence.time_range = event_view.time_range;
 		occurrence.depth = event_view.depth;
 		occurrence.exclude_time = exclude_time;
-		occurrence.exclude_time_without_context_switch = exclude_time;
 		occurrence.thread_id = event_scope.thread_id;
 
 		// The listener of the context switch events of the occurrence is the one of the stack tree which the
@@ -664,13 +694,11 @@ namespace UEBabyPram::InsightFilter
 				BuildDurationDistribution(statistic);
 			}
 
-			// The context switch events are complete now, so the time which the thread spent out of
-			// the CPU in the whole time range of the occurrence is kept as the context switch time of
-			// the occurrence and removed from its exclude time, which the occurrence is initialized
-			// with. The time is read from the listener which the occurrence collected its blocks with, and
-			// a range which carries no collected context switch event is treated as active in the whole
-			// range by GetContextSwitchStatis(), so its context switch time stays zero and its exclude
-			// time stays.
+			// The context switch events are complete now, so the time which the thread spent out of the CPU in the
+			// whole time range of the occurrence is kept as the context switch time of the occurrence. The time is read
+			// from the listener which the occurrence collected its blocks with, and a range which carries no collected
+			// context switch event is treated as active in the whole range by GetContextSwitchStatis(), so its context
+			// switch time stays zero.
 			for (auto& occurrence : statistic.top_occurrences)
 			{
 				auto get_context_switch_statis = [&](Potato::Misc::IndexSpan<DurationSec> time_range)
@@ -687,12 +715,7 @@ namespace UEBabyPram::InsightFilter
 				};
 
 				auto context_switch_statis = get_context_switch_statis(occurrence.time_range);
-				DurationSec switched_out_time = occurrence.time_range.Size() - context_switch_statis.removed_context_switch_time;
-				occurrence.context_switch_time = switched_out_time;
-				occurrence.exclude_time_without_context_switch = std::max(
-					DurationSec::zero(),
-					occurrence.exclude_time_without_context_switch - switched_out_time
-				);
+				occurrence.context_switch_time = occurrence.time_range.Size() - context_switch_statis.removed_context_switch_time;
 			}
 
 			// Report the longest occurrence of the top list first, the shortest one is the last, the
@@ -948,13 +971,12 @@ namespace UEBabyPram::InsightFilter
 				thread_name = thread_info->thread_name;
 			}
 
-			OutputLog<L"                    <{:<4}> TName:<{:}>, D:<{:.3f}ms>, E:<{:.3f}ms>, ENCS:<{:.3f}ms>, CS:<{:.3f}ms>, TR: [{}, {}]">(
+			OutputLog<L"                    <{:<4}> TName:<{:}>, D:<{:.3f}ms>, E:<{:.3f}ms>, CS:<{:.3f}ms>, TR: [{}, {}]">(
 				printer,
 				index,
 				thread_name,
 				occurrence.time_range.Size().count() * 1000.0,
 				occurrence.exclude_time.count() * 1000.0,
-				occurrence.exclude_time_without_context_switch.count() * 1000.0,
 				occurrence.context_switch_time.count() * 1000.0,
 				begin_time,
 				end_time
@@ -1220,13 +1242,13 @@ namespace UEBabyPram::InsightFilter
 
 		// The context switch time of an occurrence is the time which the thread spent out of the CPU inside it, so a
 		// trace which carries no context switch event carries no such time, and the report tells it instead of
-		// printing the ENCS column as if the thread was always on the CPU.
+		// printing the CS column as if the thread was always on the CPU.
 		if (!context_switch_streamer.HasContextSwitchEvent())
 		{
 			OutputNoContextSwitchEventNote(printer);
 		}
 
-		OutputLog<L"    (D: Duration; E: Exclude; ENCS: E without CS; CS: Context Switch; TR: Time Range; TName: Thread Name)">(
+		OutputLog<L"    (D: Duration; E: Exclude; CS: Context Switch; TR: Time Range; TName: Thread Name)">(
 			printer
 		);
 
