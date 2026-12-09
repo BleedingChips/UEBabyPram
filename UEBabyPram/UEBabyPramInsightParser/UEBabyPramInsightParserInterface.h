@@ -40,6 +40,8 @@ namespace UEBabyPram::InsightParser
 
 		BOOK_MARKS_SPEC,
 		BOOK_MARKS,
+
+		LOADING,
 	};
 
 	struct BaseParser
@@ -68,6 +70,15 @@ namespace UEBabyPram::InsightParser
 		//virtual void SetMetadata(uint32 SpecId, uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 TimerId, uint32 ThreadId) {}
 		static bool TryReadFromMetaData(MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, char const* field_name, wchar_t const*& out_string, std::size_t& string_len);
 		virtual void AllAnalyzeDone() {};
+		virtual void StartAsyncLoading(double time) {};
+		virtual void SuspendAsyncLoading(double time) {};
+		virtual void ResumeAsyncLoading(double time) {};
+		virtual void OnPackageSummary(uint64 package, uint64 linker, char const* name_18, uint32 name_18_length, wchar_t const* name_32, uint32 name_32_length, uint32 total_header_size, uint32 import_count, uint32 export_count, int32 priority) {};
+		virtual void OnNewLinker(uint64 linker) {}
+		virtual void OnDestoryLinker(uint64 linker) {}
+		virtual void OnClassInfo(uint64 class_info, char const* class_name, uint32 class_name_len, wchar_t const* class_name32, uint32 class_name32_len) {}
+		virtual void OnBatchIssued(uint64 batch_id, double time) {}
+		virtual void OnBatchResolved(uint64 batch_id, double time, uint64 total_size) {}
 	};
 
 	using AsyncFunctionT = bool(*)(void*);
