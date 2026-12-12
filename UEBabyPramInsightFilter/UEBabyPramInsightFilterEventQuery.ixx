@@ -173,6 +173,19 @@ export namespace UEBabyPram::InsightFilter
 		bool IsThreadMatched(ThreadID thread_id) const;
 		bool IsThreadMatched(ThreadSystemID thread_system_id) const;
 
+		// Whether any query can count an occurrence of a stack tree in the time range: only the time condition of the
+		// queries is checked, against the whole tree, which is the check which the walk does before it searches the
+		// events. True is returned when at least one query matches.
+		bool IsTreeTimeMatched(Potato::Misc::IndexSpan<DurationSec> tree_time_range) const;
+
+		// Whether any query can count an occurrence of a stack tree of the thread in the time range. Only the thread
+		// condition and the time condition of the queries are checked, no event of the tree is looked up, so a caller
+		// drops a tree which no query can count without the walk. True is returned when at least one query matches
+		// both of the conditions itself.
+		bool IsThreadTimeMatched(ThreadID thread_id, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const;
+		// The same with the thread and the time range read from the stack tree, false when it carries no time range.
+		bool IsThreadTimeMatched(ThreadCPUEventView event_scope) const;
+
 		// One event of the stack tree which completes a query and which the chain element of the query counts, the
 		// event and the element which counts it.
 		struct EventMatch
@@ -187,8 +200,8 @@ export namespace UEBabyPram::InsightFilter
 			bool is_merged = false;
 			// The FindResult of the ancestors of the matched event, from the root to its parent, so the count of the
 			// entries is the depth of the event. The matched event itself is not a part of the span, its own result is
-			// the event_view above. The span points into the scratch stack of the mapping, so it is only valid while
-			// the visitor is running.
+			// the event_view above. The span points into the find_stack of the walk, so it is only valid while the
+			// visitor is running.
 			std::span<ThreadCPUEventView::FindResult const> find_stack;
 		};
 
@@ -218,10 +231,19 @@ export namespace UEBabyPram::InsightFilter
 		// ancestor, and a child chain which matched stays true for every ancestor. A cache entry is reused only
 		// while the event contains the event whose result it carries and its depth is smaller.
 		//
-		// The FindResult stack is owned by the mapping and reused for every tree.
+		// The FindResult stack is provided by the caller: it has to carry at least event_scope.max_depth + 1 entries,
+		// and it is filled by the walk, so a caller which walks many trees keeps it as a cache and resizes it for
+		// every tree. The walk only reads the mapping, so several trees may be walked at once with one stack each. The
+		// overload without the stack creates one for the call.
 		//
 		// True is returned when a chain element of a query matched at least one event whose time, P and C
 		// conditions are satisfied, false when no query matched an event.
+		bool ForEachMatchedEvent(
+			ThreadCPUEventView event_scope,
+			std::span<ThreadCPUEventView::FindResult> find_stack,
+			MatchVisitorT visitor
+		) const;
+		// The same walk with a stack which is created for the call.
 		bool ForEachMatchedEvent(ThreadCPUEventView event_scope, MatchVisitorT visitor) const;
 
 		// Whether the stack tree satisfies the queries, which is the question of whether a tree is kept by a query: the
@@ -270,9 +292,6 @@ export namespace UEBabyPram::InsightFilter
 
 		std::pmr::unsynchronized_pool_resource resource;
 		std::pmr::vector<Query> queries;
-		// The stack of the one-pass walk of ForEachMatchedEvent(), reused for every tree and cleared before it is
-		// filled. It is mutable because the walk is a const operation which only uses it as scratch storage.
-		mutable std::vector<ThreadCPUEventView::FindResult> find_stack;
 		// The matcher needs the event name in UTF-8, the scratch buffer avoids an allocation per event.
 		std::u8string encoded_event_name;
 	};

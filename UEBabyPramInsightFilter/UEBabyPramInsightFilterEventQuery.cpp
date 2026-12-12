@@ -546,6 +546,17 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::ForEachMatchedEvent(ThreadCPUEventView event_scope, MatchVisitorT visitor) const
 	{
+		// The walk needs a stack of the depth of the tree, a caller which walks many trees keeps its own one instead.
+		std::vector<ThreadCPUEventView::FindResult> find_stack(event_scope.max_depth + 1);
+		return ForEachMatchedEvent(event_scope, find_stack, visitor);
+	}
+
+	bool EventQueryMapping::ForEachMatchedEvent(
+		ThreadCPUEventView event_scope,
+		std::span<ThreadCPUEventView::FindResult> find_stack,
+		MatchVisitorT visitor
+	) const
+	{
 		if (!visitor || queries.empty())
 		{
 			return false;
@@ -559,10 +570,7 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		// The stack is owned by the mapping and is cleared and sized once for this tree. ForEachEvent() fills it
-		// from the begin of every event, so the parent and the P chain of a match are read from it directly.
-		find_stack.clear();
-		find_stack.resize(event_scope.max_depth + 1);
+		assert(find_stack.size() > event_scope.max_depth);
 
 		bool is_chain_matched = false;
 
@@ -837,6 +845,46 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		return false;
+	}
+
+	bool EventQueryMapping::IsTreeTimeMatched(Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
+	{
+		for (auto const& query : queries)
+		{
+			if (IsTreeTimeMatched(query, tree_time_range))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	bool EventQueryMapping::IsThreadTimeMatched(ThreadID thread_id, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
+	{
+		// Only the thread and the time conditions are checked, so a tree which no query can count is dropped without
+		// walking its events. Both of the conditions have to be matched by the same query.
+		for (auto const& query : queries)
+		{
+			if (IsThreadMatched(query, thread_id) && IsTreeTimeMatched(query, tree_time_range))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	bool EventQueryMapping::IsThreadTimeMatched(ThreadCPUEventView event_scope) const
+	{
+		// A tree which carries no time range is not matched by the walk either.
+		auto tree_time_range = event_scope.GetTimeRange();
+		if (!tree_time_range)
+		{
+			return false;
+		}
+
+		return IsThreadTimeMatched(event_scope.thread_id, *tree_time_range);
 	}
 
 	bool EventQueryMapping::IsThreadMatched(Query const& query, ThreadID thread_id)

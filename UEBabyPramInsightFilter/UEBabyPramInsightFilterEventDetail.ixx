@@ -128,6 +128,8 @@ export namespace UEBabyPram::InsightFilter
 		// The query system which is built from Config::query, the ids of the events are resolved into
 		// it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
+		// The scratch stack of the query walk, it is sized for every reported tree and reused.
+		std::vector<ThreadCPUEventView::FindResult> find_stack;
 		std::pmr::vector<StoredView> stored_views;
 		std::u8string query_text;
 		std::size_t max_view_count = 10;

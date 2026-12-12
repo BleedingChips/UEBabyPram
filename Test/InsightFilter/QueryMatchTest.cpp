@@ -213,6 +213,46 @@ int main()
 	);
 	Check(too_small_count == 0, "ForEachEvent refuses a stack which is smaller than max_depth + 1");
 
+	// The quick filters only check the thread and the time conditions of the queries, so a tree which no query can
+	// count is dropped without walking its events.
+	EventQueryMapping::Config thread_config;
+	thread_config.queries.push_back(Parse(u8"(^A^)&Thread=(^Worker^)"));
+	EventQueryMapping thread_mapping(std::move(thread_config));
+	thread_mapping.AddThread(ThreadID{ 1 }, ThreadSystemID{ 1 }, "Worker");
+
+	Check(thread_mapping.IsThreadMatched(ThreadID{ 1 }), "the thread condition matches the Worker thread");
+	Check(!thread_mapping.IsThreadMatched(ThreadID{ 2 }), "the thread condition rejects every other thread");
+
+	EventQueryMapping::Config time_config;
+	time_config.queries.push_back(Parse(u8"(^A^)&Time=[0s,2s]"));
+	EventQueryMapping time_mapping(std::move(time_config));
+
+	auto time_span = [](double begin, double end)
+	{
+		return Potato::Misc::IndexSpan<DurationSec>{ DurationSec{ begin }, DurationSec{ end } };
+	};
+
+	Check(time_mapping.IsTreeTimeMatched(time_span(0.0, 1.0)), "the time condition matches the overlapping range");
+	Check(!time_mapping.IsTreeTimeMatched(time_span(3.0, 5.0)), "the time condition rejects the other range");
+	Check(time_mapping.IsThreadTimeMatched(ThreadID{ 9 }, time_span(0.0, 1.0)), "the time condition alone keeps the tree");
+	Check(!time_mapping.IsThreadTimeMatched(ThreadID{ 9 }, time_span(3.0, 5.0)), "no query matches the thread and the range");
+
+	// The overload with the stack tree reads the thread and the time range from it.
+	ThreadCPUEvent late_events[] = {
+		{ EventID{ 1 }, DurationSec{ 3.0 }, 0 },
+		{ EventID{}, DurationSec{ 5.0 }, 0 },
+	};
+	ThreadCPUEventView late_scope{
+		ThreadID{ 2 },
+		ThreadSystemID{ 2 },
+		std::span<ThreadCPUEvent const>{ late_events },
+		std::nullopt,
+		1
+	};
+
+	Check(time_mapping.IsThreadTimeMatched(scope), "the tree overload reads the thread and the range of the tree");
+	Check(!time_mapping.IsThreadTimeMatched(late_scope), "the tree overload rejects the tree which no query can count");
+
 
 	// The memory tag name is matched segment by segment.
 	auto matches_tag = [](std::u8string_view query, std::u8string_view tag)

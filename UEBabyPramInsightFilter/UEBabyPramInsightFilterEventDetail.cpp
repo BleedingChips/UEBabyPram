@@ -444,7 +444,8 @@ namespace UEBabyPram::InsightFilter
 			// the outer match, so they are popped and only the outermost matches are reported, which is what keeps a
 			// broad element like '%' from creating one group per event.
 			std::vector<ThreadCPUEventView::EventView> outermost_matches;
-			query_mapping.ForEachMatchedEvent(event_scope, [&outermost_matches](EventQueryMapping::EventMatch const& match)
+			find_stack.resize(event_scope.max_depth + 1);
+			query_mapping.ForEachMatchedEvent(event_scope, find_stack, [&outermost_matches](EventQueryMapping::EventMatch const& match)
 			{
 				while (
 					!outermost_matches.empty()

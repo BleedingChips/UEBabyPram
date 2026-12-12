@@ -64,6 +64,7 @@ namespace UEBabyPram::InsightFilter
 		, report_order(&resource)
 		, candidate_occurrences(&resource)
 		, matched_occurrences(&resource)
+		, find_stack(&resource)
 		, top_count(in_config.top_count)
 	{
 	}
@@ -166,7 +167,10 @@ namespace UEBabyPram::InsightFilter
 			candidate_occurrences.clear();
 		};
 
-		query_mapping.ForEachMatchedEvent(event_scope, [&](EventQueryMapping::EventMatch const& match) {
+		// The stack of the query walk is sized for this tree and reused for the next one.
+		find_stack.resize(event_scope.max_depth + 1);
+
+		query_mapping.ForEachMatchedEvent(event_scope, find_stack, [&](EventQueryMapping::EventMatch const& match) {
 			if (match.is_merged)
 			{
 				while (

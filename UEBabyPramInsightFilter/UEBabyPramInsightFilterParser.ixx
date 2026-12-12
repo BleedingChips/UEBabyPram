@@ -17,6 +17,7 @@ export namespace UEBabyPram::InsightFilter
 	{
 		virtual ~Parser() = default;
 		virtual bool PrintToLog(Potato::Log::LogPrinter& printer) { return false; }
+		virtual void OnTaskContext(Potato::Task::Context& context) {}
 	};
 
 	// The limit of a buffered top-N list: the count which is reported plus a slack of half of that count capped at

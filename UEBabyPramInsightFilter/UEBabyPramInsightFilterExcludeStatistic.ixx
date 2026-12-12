@@ -110,6 +110,8 @@ export namespace UEBabyPram::InsightFilter
 		// The occurrences of the current stack tree after the nested matches are collapsed, they are what the
 		// statistics are recorded from.
 		std::pmr::vector<ThreadCPUEventView::EventView> matched_occurrences;
+		// The scratch stack of the query walk, it is sized for every tree and reused.
+		std::pmr::vector<ThreadCPUEventView::FindResult> find_stack;
 		std::size_t top_count = 50;
 	};
 }
