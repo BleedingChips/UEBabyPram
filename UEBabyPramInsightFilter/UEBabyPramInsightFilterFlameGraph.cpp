@@ -176,14 +176,10 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The view of the stack tree points into the storage of the analysis, which is reused after the stack tree is
-		// analyzed, so the events are copied and they are aggregated when the whole trace is analyzed.
-		auto& stored_view = stored_views.emplace_back(&resource);
+		// analyzed, so the events are copied into the storage of the kept tree and they are aggregated when the whole
+		// trace is analyzed.
+		auto& stored_view = stored_views.emplace_back(event_scope, &resource);
 		stored_view.duration = duration;
-		stored_view.thread_id = event_scope.thread_id;
-		stored_view.system_thread_id = event_scope.system_thread_id;
-		stored_view.frame_count = event_scope.frame_count;
-		stored_view.max_depth = event_scope.max_depth;
-		stored_view.events.assign(event_scope.view.begin(), event_scope.view.end());
 
 		// The buffer is only sorted when it carries more than max_view_count plus the slack, so the sort is paid once
 		// per slack kept trees instead of once per tree: the sort keeps the longest max_view_count trees of the buffer,
@@ -219,13 +215,7 @@ namespace UEBabyPram::InsightFilter
 		// matches, which are complete now.
 		for (auto& stored_view : stored_views)
 		{
-			AggregateStackTree(ThreadCPUEventView{
-				stored_view.thread_id,
-				stored_view.system_thread_id,
-				std::span<ThreadCPUEvent const>{ stored_view.events },
-				stored_view.frame_count,
-				stored_view.max_depth
-			});
+			AggregateStackTree(stored_view.storage);
 		}
 	}
 

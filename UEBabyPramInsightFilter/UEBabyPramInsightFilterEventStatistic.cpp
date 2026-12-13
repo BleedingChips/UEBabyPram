@@ -395,7 +395,18 @@ namespace UEBabyPram::InsightFilter
 			event_name = event_spec.name_view;
 		}
 
-		return &statistics.try_emplace(event_name, &resource).first->second;
+		// The statistic is created once per name and kept by a shared pointer, so the map never moves it while the
+		// trees are analyzed.
+		auto found = statistics.find(event_name);
+		if (found == statistics.end())
+		{
+			found = statistics.emplace(
+				event_name,
+				std::allocate_shared<EventStatistic>(std::pmr::polymorphic_allocator<EventStatistic>{ &resource }, &resource)
+			).first;
+		}
+
+		return found->second.get();
 	}
 
 	void EventStatisticParser::RecordEventOccurrence(
@@ -467,7 +478,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			for (auto& entry : statistics)
 			{
-				EventStatistic& statistic = entry.second;
+				EventStatistic& statistic = *entry.second;
 
 				// The buffer is only sorted when it is over its limit, so it is cut to top_count here.
 				if (statistic.top_occurrences.size() > top_count)
@@ -534,6 +545,56 @@ namespace UEBabyPram::InsightFilter
 					});
 			}
 		}
+	}
+
+	void EventStatisticParser::OnTaskContext(Potato::Task::Context& context)
+	{
+		std::size_t sub_task_count = 1;
+		std::size_t suggest_thread_count = 0;
+		if (Potato::Task::Context::GetSuggestThreadCount() > 2)
+		{
+			suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount() - 2;
+			if (suggest_thread_count > 2)
+			{
+				sub_task_count = suggest_thread_count - 1;
+			}
+		}
+
+		if (suggest_thread_count != 0)
+		{
+			context.CreateThreads(suggest_thread_count);
+		}
+		
+		auto node2 = context.CreateLambdaNodeWithSelf([this](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable {
+			AsyncOrrcuenceFunction(context, param, node);
+			});
+
+		for (std::size_t i = 0; i < sub_task_count; ++i)
+		{
+			auto node1 = context.CreateLambdaNodeWithSelf([this, walk_context = QueryMatchingContext{}](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable {
+				AsyncQueryMatchingFunction(walk_context, context, param, node);
+				});
+
+			Potato::Task::Node::Parameter parameter;
+
+			if (i != 0)
+			{
+				parameter.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{1};
+			}
+
+			context.Commit(*node1, parameter);
+			context.Commit(*node2, parameter);
+		}
+	}
+
+	void EventStatisticParser::AsyncOrrcuenceFunction(Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	{
+
+	}
+
+	void EventStatisticParser::AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	{
+
 	}
 
 	void EventStatisticParser::BuildFrameStatistic(EventStatistic& statistic)
@@ -964,9 +1025,9 @@ namespace UEBabyPram::InsightFilter
 			std::vector<std::pair<std::u8string_view, EventStatistic const*>> statistics;
 			for (auto const& entry : event_statistics[query_index])
 			{
-				if (entry.second.count != 0)
+				if (entry.second->count != 0)
 				{
-					statistics.emplace_back(entry.first, &entry.second);
+					statistics.emplace_back(entry.first, entry.second.get());
 				}
 			}
 
@@ -1051,7 +1112,7 @@ namespace UEBabyPram::InsightFilter
 			std::size_t counted_event_count = 0;
 			for (auto const& entry : statistics)
 			{
-				if (entry.second.count != 0)
+				if (entry.second->count != 0)
 				{
 					++counted_event_count;
 				}
@@ -1067,7 +1128,7 @@ namespace UEBabyPram::InsightFilter
 			bool is_merged = IsMergedKind(queries[query_index].node.kind);
 			for (auto const& entry : statistics)
 			{
-				PrintEventStatistic(printer, entry.second, entry.first, is_merged);
+				PrintEventStatistic(printer, *entry.second, entry.first, is_merged);
 			}
 		}
 

@@ -49,7 +49,6 @@ namespace UEBabyPram::InsightParser
 				thread_id,
 				thread_system_id,
 				std::span(stacks.data(), stacks.size()),
-				std::nullopt,
 				max_depth
 				});
 			stacks.clear();

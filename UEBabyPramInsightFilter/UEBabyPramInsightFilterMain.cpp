@@ -278,6 +278,7 @@ int main(int argc, char* argv[])
 		{
 			if (InputPtr->FlushBuffer())
 			{
+				param.trigger_time = std::chrono::steady_clock::now() + std::chrono::microseconds{ 1 };
 				context.Commit(self, param);
 			}
 		}
@@ -286,6 +287,8 @@ int main(int argc, char* argv[])
 	context.Commit(*reader_node);
 
 	context.CreateThreads(1);
+
+	setting.parser->OnTaskContext(context);
 
 
 	UEBabyPram::InsightParser::ExecuteParser(Input, *setting.parser, wrapper);

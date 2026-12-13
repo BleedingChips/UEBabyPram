@@ -157,20 +157,14 @@ namespace UEBabyPram::InsightFilter
 
 		// The view of the stack tree points into the storage of the analysis, which is reused after the
 		// stack tree is analyzed, so the events are copied into the storage of the parser.
-		auto& stored_view = stored_views.emplace_back(&resource);
+		auto& stored_view = stored_views.emplace_back(event_scope, &resource);
 		stored_view.duration = duration;
-		stored_view.thread_id = event_scope.thread_id;
-		stored_view.system_thread_id = event_scope.system_thread_id;
-		stored_view.frame_count = event_scope.frame_count;
-		stored_view.max_depth = event_scope.max_depth;
 
 		// The listener collects the context switch events of the time range of the stack tree, the
 		// blocks which are already completed are given to it as well, so the time which the thread
 		// spent off the CPU is available even when the context switch events of the range precede the
 		// stack tree.
 		stored_view.context_switch_listener = context_switch_streamer.AddListener(event_scope.system_thread_id, *time_range);
-
-		stored_view.events.assign(event_scope.view.begin(), event_scope.view.end());
 
 		// The buffer is only sorted when it carries more than max_view_count plus the slack, so the sort is paid once
 		// per slack kept trees instead of once per tree: the sort keeps the longest max_view_count trees of the buffer,
@@ -239,16 +233,21 @@ namespace UEBabyPram::InsightFilter
 		{
 			auto const& stored_view = stored_views[view_index];
 
+			// The stored tree is read as a view again, it is the source of the time ranges and of the exclude
+			// time of the events, the context switch statis of every range is asked from the listener of the
+			// stack tree.
+			ThreadCPUEventView event_scope = stored_view.storage;
+
 			// The time ranges only decide which stack trees are kept, not which events of a kept tree are
 			// reported, so the report of this view is not cut to the ranges whichever report it carries.
 			std::string_view thread_name{ "<Unknow>" };
-			if (auto thread_info = GetThreadInfo(stored_view.thread_id); thread_info && !thread_info->thread_name.empty())
+			if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info && !thread_info->thread_name.empty())
 			{
 				thread_name = thread_info->thread_name;
 			}
 
-			DurationSec begin_time = stored_view.events.empty() ? DurationSec::zero() : stored_view.events.front().time;
-			DurationSec end_time = stored_view.events.empty() ? DurationSec::zero() : stored_view.events.back().time;
+			DurationSec begin_time = event_scope.view.empty() ? DurationSec::zero() : event_scope.view.front().time;
+			DurationSec end_time = event_scope.view.empty() ? DurationSec::zero() : event_scope.view.back().time;
 			Potato::Misc::IndexSpan<DurationSec> view_time_range{ begin_time, end_time };
 
 			OutputLog<L"    View <{}>: TName:<{}>, TR:<[{}, {}]>, E:<{:.3f}ms>">(
@@ -260,21 +259,10 @@ namespace UEBabyPram::InsightFilter
 				view_time_range.Size().count() * 1000.0
 			);
 
-			if (stored_view.events.empty())
+			if (event_scope.view.empty())
 			{
 				continue;
 			}
-
-			// The view which is built over the copied events is the source of the time ranges and of the
-			// exclude time of the events, the context switch statis of every range is asked from the
-			// listener of the stack tree.
-			ThreadCPUEventView event_scope{
-				stored_view.thread_id,
-				stored_view.system_thread_id,
-				std::span<ThreadCPUEvent const>{ stored_view.events },
-				stored_view.frame_count,
-				stored_view.max_depth
-			};
 
 			auto context_switch_provider = [&stored_view](Potato::Misc::IndexSpan<DurationSec> range) {
 				if (auto& listener = stored_view.context_switch_listener; listener)

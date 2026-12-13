@@ -97,7 +97,6 @@ int main()
 		ThreadID{ 1 },
 		ThreadSystemID{ 1 },
 		std::span<ThreadCPUEvent const>{ events },
-		std::nullopt,
 		3
 	};
 
@@ -213,6 +212,36 @@ int main()
 	);
 	Check(too_small_count == 0, "ForEachEvent refuses a stack which is smaller than max_depth + 1");
 
+	// The storage is the persistent version of the view: it copies the events of the tree, and it is converted back
+	// into a view over the copies, so the view stays valid after the storage of the analysis is reused.
+	ThreadCPUEventStorage storage{ scope };
+	ThreadCPUEventView stored_scope = storage;
+	Check(stored_scope.thread_id == scope.thread_id, "the storage keeps the thread id of the tree");
+	Check(stored_scope.system_thread_id == scope.system_thread_id, "the storage keeps the system thread id of the tree");
+	Check(stored_scope.max_depth == scope.max_depth, "the storage keeps the largest depth of the tree");
+	Check(stored_scope.view.size() == scope.view.size(), "the storage copies every event of the tree");
+	Check(
+		stored_scope.view.front().event_id == scope.view.front().event_id
+		&& stored_scope.view.back().event_id == scope.view.back().event_id
+		&& stored_scope.view.back().time == scope.view.back().time,
+		"the storage copies the events in the order of the call"
+	);
+	Check(
+		stored_scope.GetTimeRange().has_value()
+		&& scope.GetTimeRange().has_value()
+		&& stored_scope.GetTimeRange()->Begin() == scope.GetTimeRange()->Begin()
+		&& stored_scope.GetTimeRange()->End() == scope.GetTimeRange()->End(),
+		"the stored view carries the time range of the tree"
+	);
+	Check(Collect(mapping, stored_scope, 1) == Collect(mapping, scope, 1), "the stored view matches the queries of the tree");
+
+	// A storage which is kept is reused for the next tree instead of being created again.
+	ThreadCPUEventStorage reused_storage;
+	Check(reused_storage.events.empty(), "a default storage carries no event");
+	reused_storage.Assign(scope);
+	ThreadCPUEventView reused_scope = reused_storage;
+	Check(reused_scope.view.size() == scope.view.size(), "Assign replaces the stored tree with the tree of the view");
+
 	// The quick filters only check the thread and the time conditions of the queries, so a tree which no query can
 	// count is dropped without walking its events.
 	EventQueryMapping::Config thread_config;
@@ -246,7 +275,6 @@ int main()
 		ThreadID{ 2 },
 		ThreadSystemID{ 2 },
 		std::span<ThreadCPUEvent const>{ late_events },
-		std::nullopt,
 		1
 	};
 

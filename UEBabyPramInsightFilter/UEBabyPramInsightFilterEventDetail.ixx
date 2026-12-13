@@ -64,26 +64,22 @@ export namespace UEBabyPram::InsightFilter
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 		};
 
-		// One saved stack tree: the identity of the thread and a copy of the events of the whole stack
-		// tree. The view which the parser receives only points into the storage of the analysis, so the
-		// events are copied here, and the saved view can be reported after the analysis is done. The
-		// listener collects the context switch events of the time range of the stack tree, so the time
-		// which the thread spent off the CPU is reported for the view and for every event of it.
+		// One saved stack tree: the storage of the events of the whole tree and the listener which collects the
+		// context switch events of the time range of the stack tree, so the time which the thread spent off the CPU
+		// is reported for the view and for every event of it. The view which the parser receives only points into
+		// the storage of the analysis, so the events are copied into the storage of the saved view (see
+		// ThreadCPUEventStorage), and the saved view can be reported after the analysis is done.
 		struct StoredView
 		{
-			StoredView(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: events(resource) {}
+			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: storage(view, resource) {}
 
 			// The duration of the whole stack tree, it is what the longest ones are picked by.
 			DurationSec duration = DurationSec::zero();
-			ThreadID thread_id;
-			ThreadSystemID system_thread_id;
-			std::optional<std::size_t> frame_count;
-			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the report
-			// builds over the copied events.
-			std::size_t max_depth = 0;
+			// The events of the saved stack tree and the identity of its thread, the report converts it back into a
+			// view of the whole tree.
+			ThreadCPUEventStorage storage;
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
-			std::pmr::vector<ThreadCPUEvent> events;
 		};
 
 		EventDetailParser(Config config = {});

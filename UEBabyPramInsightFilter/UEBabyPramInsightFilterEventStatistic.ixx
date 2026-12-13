@@ -80,7 +80,9 @@ export namespace UEBabyPram::InsightFilter
 		};
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
-		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map.
+		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map. The map keeps
+		// it by a shared pointer, so the statistic of a name never moves once it is created and a reader may hold the
+		// statistic of a map which is still being filled.
 		struct EventStatistic
 		{
 			// One bucket of the histogram of the duration of the single occurrence.
@@ -141,7 +143,8 @@ export namespace UEBabyPram::InsightFilter
 
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
 		// merged_event_names), so the ids which carry the same name share one statistic while the trees are analyzed.
-		using EventStatisticMap = std::pmr::map<std::u8string_view, EventStatistic>;
+		// A statistic is held by a shared pointer, so it is created once per name and is never moved by the map.
+		using EventStatisticMap = std::pmr::map<std::u8string_view, std::shared_ptr<EventStatistic>>;
 
 		// One occurrence of the stack tree which the query system matched: the event and the query.
 		struct Occurrence
@@ -163,7 +166,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
 		virtual void AllAnalyzeDone() override;
-		//virtual void OnTaskContext(Potato::Task::Context& context) override;
+		virtual void OnTaskContext(Potato::Task::Context& context) override;
 
 		// The temporary buffers of one match walk: the matches which an outer match may still replace, and the scratch
 		// stack of the query walk. The parser keeps one of them for the trees which it analyzes, and a task of a
@@ -177,7 +180,8 @@ export namespace UEBabyPram::InsightFilter
 			std::pmr::vector<ThreadCPUEventView::FindResult> find_stack;
 		};
 
-		//virtual void AsyncQueryMatchingFunction(QueryMatchingContext& );
+		virtual void AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		virtual void AsyncOrrcuenceFunction(Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
@@ -267,6 +271,27 @@ export namespace UEBabyPram::InsightFilter
 		QueryMatchingContext query_matching_context;
 		// The occurrences of the current stack tree after the nested matches are collapsed, in the order of the query.
 		std::pmr::vector<Occurrence> matched_occurrences;
+
+		std::atomic_bool analyze_done;
+		std::atomic_bool recorded_done;
+
+		std::mutex reused_mutex;
+		std::vector<ThreadCPUEventStorage> reused_event_storage;
+
+		struct OccurrenceStorage
+		{
+			ThreadID thread_id;
+			ThreadSystemID system_thread_id;
+			std::vector<Occurrence> occurrences;
+		};
+
+		std::mutex event_view_mutex;
+		std::vector<ThreadCPUEventStorage> pending_event_storage;
+		std::vector<OccurrenceStorage> reused_occurrence_storage;
+		std::size_t current_thread = 1;
+
+		std::mutex occurrence_mutex;
+		std::vector<OccurrenceStorage> pending_occurrence_storage;
 
 		std::size_t top_count = 5;
 		// The count of the buffered occurrences which triggers a sort and a trim: top_count plus the slack, which is

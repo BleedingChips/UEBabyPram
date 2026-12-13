@@ -104,22 +104,19 @@ export namespace UEBabyPram::InsightFilter
 			std::pmr::vector<std::size_t> children;
 		};
 
-		// One kept stack tree: the duration which picks the longest ones and a copy of the events, which are the source
-		// of the aggregation. The events of the view which the parser receives only point into the storage of the
-		// analysis, which is reused after the stack tree is analyzed, so they are copied here.
+		// One kept stack tree: the duration which picks the longest ones and the storage of the events, which are the
+		// source of the aggregation. The events of the view which the parser receives only point into the storage of
+		// the analysis, which is reused after the stack tree is analyzed, so they are copied into the storage of the
+		// kept tree (see ThreadCPUEventStorage).
 		struct StoredView
 		{
-			StoredView(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: events(resource) {}
+			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: storage(view, resource) {}
 
 			DurationSec duration = DurationSec::zero();
-			ThreadID thread_id;
-			ThreadSystemID system_thread_id;
-			std::optional<std::size_t> frame_count;
-			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the
-			// aggregation builds over the copied events.
-			std::size_t max_depth = 0;
-			std::pmr::vector<ThreadCPUEvent> events;
+			// The events of the kept stack tree and the identity of its thread, the aggregation converts it back into
+			// a view of the whole tree.
+			ThreadCPUEventStorage storage;
 		};
 
 		// Aggregate one kept stack tree into the flame graph.

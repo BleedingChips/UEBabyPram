@@ -138,13 +138,11 @@ namespace UEBabyPram::InsightFilter
 					return;
 				}
 
-				FrameRecord record{ &resource };
+				FrameRecord record{ event_scope, &resource };
 				record.frame_index = total_count;
 				record.duration = duration;
 				record.time_range = current_time_range;
-				record.max_depth = event_scope.max_depth;
 				record.context_switch_listener = listener;
-				record.events.insert(record.events.end(), event_scope.view.begin(), event_scope.view.end());
 
 				// The frames are buffered and the buffer is only sorted when it carries more than max_record_frame plus
 				// the slack, so the sort is paid once per slack frames instead of once per frame: the sort keeps the
@@ -244,13 +242,9 @@ namespace UEBabyPram::InsightFilter
 				};
 
 			longest_frame_records.clear();
-			ThreadCPUEventView view{
-				game_thread_id,
-				game_thread_system_id,
-				std::span(event_records.begin()->events),
-				std::nullopt,
-				event_records.begin()->max_depth
-			};
+			// The stored frame is read as a view again, it is the source of the time ranges and of the exclude time
+			// of the events of the frame.
+			ThreadCPUEventView view = event_records.begin()->storage;
 
 			StatisRecord(view, longest_frame_records, 0);
 
@@ -272,13 +266,7 @@ namespace UEBabyPram::InsightFilter
 			for (std::size_t index = 0; index < event_records.size(); ++index)
 			{
 				temp_cross_frame_record.clear();
-				ThreadCPUEventView view{
-					game_thread_id,
-					game_thread_system_id,
-					std::span(event_records[index].events),
-					std::nullopt,
-					event_records[index].max_depth
-				};
+				ThreadCPUEventView view = event_records[index].storage;
 				StatisRecord(view, temp_cross_frame_record, index);
 				if (longest_frame_records_in_top.size() == 0)
 				{

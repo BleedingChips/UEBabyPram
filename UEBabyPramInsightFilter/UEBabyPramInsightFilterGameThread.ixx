@@ -59,8 +59,8 @@ export namespace UEBabyPram::InsightFilter
 
 		struct FrameRecord
 		{
-			FrameRecord(std::pmr::memory_resource* resource) : events(resource) {}
-			FrameRecord(FrameRecord const&) = default;
+			FrameRecord(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: storage(view, resource) {}
 			FrameRecord(FrameRecord&&) = default;
 			FrameRecord& operator=(FrameRecord&&) = default;
 			// The number of the frame in the analysis order, from 1. It is the number of the frame in the trace,
@@ -68,13 +68,12 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t frame_index = 0;
 			DurationSec duration = DurationSec::zero();
 			Potato::Misc::IndexSpan<DurationSec> time_range;
-			// The largest depth of the copied stack tree, it is handed to the ThreadCPUEventView which the analysis of
-			// the frame builds over the copied events.
-			std::size_t max_depth = 0;
 			// The listener which collects the context switch blocks of the frame, it is created with the time range of the
 			// frame, so the frame reads the time which the game thread spent out of the CPU inside the frame.
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
-			std::pmr::vector<ThreadCPUEvent> events;
+			// The events of the copied stack tree and the identity of its thread, the analysis of the frame converts it
+			// back into a view of the whole tree (see ThreadCPUEventStorage).
+			ThreadCPUEventStorage storage;
 		};
 
 		// One analyzed frame of the default mode, it is what the CSV report of the frames is written from: the summary

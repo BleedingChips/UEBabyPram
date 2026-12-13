@@ -428,7 +428,6 @@ export namespace UEBabyPram::InsightParser
 		ThreadID thread_id;
 		ThreadSystemID system_thread_id;
 		std::span<ThreadCPUEvent const> view;
-		std::optional<std::size_t> frame_count;
 		// The largest depth of the events of the tree: the root carries 0, and the deepest event carries the count
 		// of the levels which the tree has minus one. The parser fills it when the tree is completed, and the views
 		// which are copied from a tree carry it as well. It is 0 for a view which was not built from a tree.
@@ -536,6 +535,57 @@ export namespace UEBabyPram::InsightParser
 			}
 			return std::nullopt;
 		}
+	};
+
+	// The persistent version of the view of one stack tree (see ThreadCPUEventView).
+	//
+	// A view only points into the storage of the analysis, which is reused as soon as the stack tree is analyzed, so
+	// a tree which has to outlive the analysis is copied into a storage, which owns the events. A storage is built
+	// from a view, and it is converted back into a view which points into its own events, so a reader reads a stored
+	// tree exactly the way it reads the tree which the parser received.
+	struct ThreadCPUEventStorage
+	{
+		ThreadCPUEventStorage(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+			: events(resource) {}
+		// Copy the events of the tree and the identity of its thread out of the view.
+		ThreadCPUEventStorage(ThreadCPUEventView event_view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+			: thread_id(event_view.thread_id)
+			, system_thread_id(event_view.system_thread_id)
+			, max_depth(event_view.max_depth)
+			, events(event_view.view.begin(), event_view.view.end(), resource) {}
+
+		ThreadCPUEventStorage(ThreadCPUEventStorage const&) = delete;
+		ThreadCPUEventStorage& operator=(ThreadCPUEventStorage const&) = delete;
+		ThreadCPUEventStorage(ThreadCPUEventStorage&&) = default;
+		ThreadCPUEventStorage& operator=(ThreadCPUEventStorage&&) = default;
+
+		// Replace the stored tree with the tree of the view, the storage is reused instead of being created again.
+		ThreadCPUEventStorage& Assign(ThreadCPUEventView event_view)
+		{
+			thread_id = event_view.thread_id;
+			system_thread_id = event_view.system_thread_id;
+			max_depth = event_view.max_depth;
+			events.assign(event_view.view.begin(), event_view.view.end());
+			return *this;
+		}
+
+		// The view of the stored tree, it stays valid while the storage is alive and is not changed.
+		operator ThreadCPUEventView() const
+		{
+			return ThreadCPUEventView{
+				thread_id,
+				system_thread_id,
+				std::span<ThreadCPUEvent const>{ events },
+				max_depth
+			};
+		}
+
+		ThreadID thread_id;
+		ThreadSystemID system_thread_id;
+		// The largest depth of the stored tree, which is described by ThreadCPUEventView::max_depth.
+		std::size_t max_depth = 0;
+		// The events of the stored tree, which the view of the storage points into.
+		std::pmr::vector<ThreadCPUEvent> events;
 	};
 
 	// The recorder of the frames of the game thread.
