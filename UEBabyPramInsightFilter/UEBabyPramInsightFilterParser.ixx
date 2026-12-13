@@ -27,6 +27,85 @@ export namespace UEBabyPram::InsightFilter
 		return count + std::min(count / 2, std::size_t{ 200 });
 	}
 
+	// Create the threads which the tasks of an analysis run on, and return how many tasks fit into them: the threads
+	// are created up to the count which the machine suggests, one core is left for the parse thread, and the count of
+	// the tasks stays below the count of the threads minus one, so the stages of a parser fit into the machine at once.
+	inline std::size_t PrepareTaskThreads(Potato::Task::Context& context)
+	{
+		std::size_t const suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount();
+		std::size_t const thread_count = std::clamp<std::size_t>(
+			suggest_thread_count > 1 ? suggest_thread_count - 1 : 1,
+			3,
+			6
+		);
+		std::size_t const task_count = std::clamp<std::size_t>(thread_count - 2, 1, 4);
+
+		// The command line creates one thread of the context before this is called, so only the others are created
+		// here, and a context which refuses them keeps the tasks on the threads which it carries.
+		context.CreateThreads(thread_count - 1);
+
+		return task_count;
+	}
+
+	// The tasks which analyze the stack trees beside the thread which parses the trace.
+	//
+	// A parser which walks every stack tree costs the parse thread one walk per tree. This queue moves that walk to
+	// the tasks: the parse thread only copies the tree into a ThreadCPUEventStorage and queues it, and a task analyzes
+	// the copy with the analyzer of the queue. A tree is copied only when the parser asked for it (see Push), so the
+	// quick tests of the parser are what keeps the copy from being paid for every tree.
+	//
+	// The queue runs one primary task and several secondary tasks: the primary commits itself again without a delay
+	// after it consumed trees, so the pipeline is drained eagerly, and a secondary task waits a millisecond, so the
+	// tasks which find nothing do not take the core which the parse thread needs. The analyzer is called with the
+	// stored tree and with the slot of the task, which is what a parser uses for its own scratch and for the shard of
+	// the statistics which the task owns.
+	struct AsyncTreeQueue
+	{
+		// The analysis of one stored tree, which runs on one of the tasks (or on the parse thread when the analysis is
+		// drained at its end). The slot is the index of the task between 0 and the count of the tasks minus one.
+		using Analyzer = std::function<void(ThreadCPUEventView, std::size_t)>;
+
+		AsyncTreeQueue(std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+		AsyncTreeQueue(AsyncTreeQueue const&) = delete;
+		AsyncTreeQueue& operator=(AsyncTreeQueue const&) = delete;
+
+		// How many tasks the queue runs, which is also the count of the shards of the analyzer.
+		std::size_t GetTaskCount() const { return task_count; }
+
+		// The parse thread stores one tree; the storage of the tree is filled again instead of being created again.
+		void Push(ThreadCPUEventView event_scope);
+
+		// Create the threads and the tasks of the task context and start the analysis, and analyze the trees which are
+		// stored with the analyzer. The threads are created up to the count which the machine suggests, and the count
+		// of the tasks stays below the count of the threads minus one.
+		void Start(Potato::Task::Context& context, Analyzer analyzer);
+
+		// Ask the tasks to finish, wait for them, and analyze what they left behind on this thread, so no tree is lost
+		// when the task context stopped the tasks before they drained the queue.
+		void StopAndWait();
+
+	protected:
+
+		void Run(std::size_t slot, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		// Take one stored tree, false when the queue is empty.
+		bool Take(ThreadCPUEventStorage& storage);
+		void Recycle(ThreadCPUEventStorage& storage);
+
+		std::pmr::memory_resource* resource;
+		std::size_t task_count = 1;
+		Analyzer analyzer;
+
+		std::mutex queue_mutex;
+		std::deque<ThreadCPUEventStorage> pending;
+		std::deque<ThreadCPUEventStorage> reused;
+
+		std::atomic_bool stop{ true };
+		std::atomic<std::size_t> running_task_count{ 0 };
+
+		Potato::Task::Context* task_context = nullptr;
+		std::vector<Potato::Task::Node::Ptr> task_nodes;
+	};
+
 	// Sort a buffered top-N list from the longest item to the shortest one, drop the items beyond count and return the
 	// duration of the shortest kept one, which is the shortest duration which a later item has to reach to enter the
 	// buffer. The parse loop only calls it when the list is over its limit, so the sort is paid once per slack kept
@@ -295,5 +374,204 @@ export namespace UEBabyPram::InsightFilter
 		}
 
 		return re2::RE2::FullMatch(name_view, matcher);
+	}
+
+	inline AsyncTreeQueue::AsyncTreeQueue(std::pmr::memory_resource* in_resource)
+		: resource(in_resource)
+	{
+	}
+
+	inline bool AsyncTreeQueue::Take(ThreadCPUEventStorage& storage)
+	{
+		std::lock_guard lock(queue_mutex);
+		if (pending.empty())
+		{
+			return false;
+		}
+
+		storage = std::move(pending.front());
+		pending.pop_front();
+		return true;
+	}
+
+	inline void AsyncTreeQueue::Recycle(ThreadCPUEventStorage& storage)
+	{
+		std::lock_guard lock(queue_mutex);
+		reused.push_back(std::move(storage));
+	}
+
+	inline void AsyncTreeQueue::Push(ThreadCPUEventView event_scope)
+	{
+		ThreadCPUEventStorage storage{ resource };
+		{
+			std::lock_guard lock(queue_mutex);
+			if (!reused.empty())
+			{
+				storage = std::move(reused.back());
+				reused.pop_back();
+			}
+		}
+
+		// The view of the tree only points into the storage of the analysis, which is reused as soon as the tree is
+		// analyzed, so the tree is copied before it is queued.
+		storage.Assign(event_scope);
+
+		std::lock_guard lock(queue_mutex);
+		pending.push_back(std::move(storage));
+	}
+
+	inline void AsyncTreeQueue::Run(std::size_t slot, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	{
+		// The queue is drained by the call which found it: the task only returns to the task system when nothing is
+		// left, so a burst of trees is analyzed by one call instead of waking a task for every tree.
+		bool has_consumed = false;
+		for (;;)
+		{
+			ThreadCPUEventStorage storage{ resource };
+			if (!Take(storage))
+			{
+				break;
+			}
+
+			analyzer(ThreadCPUEventView(storage), slot);
+			Recycle(storage);
+			has_consumed = true;
+		}
+
+		// The analysis is done, so the task stops without committing itself again.
+		if (stop)
+		{
+			running_task_count.fetch_sub(1);
+			return;
+		}
+
+		// The primary task keeps the pipeline drained, and a secondary task waits a millisecond, so the tasks which
+		// find nothing do not take the core which the parse thread needs.
+		if (is_primary && has_consumed)
+		{
+			param.trigger_time.reset();
+		}
+		else {
+			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{ 1 };
+		}
+
+		if (!context.Commit(self, param))
+		{
+			running_task_count.fetch_sub(1);
+		}
+	}
+
+	inline void AsyncTreeQueue::Start(Potato::Task::Context& context, Analyzer in_analyzer)
+	{
+		analyzer = std::move(in_analyzer);
+		task_context = &context;
+
+		task_count = PrepareTaskThreads(context);
+
+		stop = false;
+		running_task_count = task_count;
+
+		task_nodes.clear();
+		task_nodes.reserve(task_count);
+
+		for (std::size_t slot = 0; slot < task_count; ++slot)
+		{
+			bool const is_primary = slot == 0;
+			task_nodes.push_back(context.CreateLambdaNodeWithSelf(
+				[this, slot, is_primary](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable
+				{
+					Run(slot, is_primary, context, param, node);
+				}
+			));
+		}
+
+		// A task which the context does not create or does not take never runs, so it is retired at once, otherwise
+		// the end of the analysis would wait for a task which was never scheduled.
+		for (auto& node : task_nodes)
+		{
+			if (!node || !context.Commit(*node))
+			{
+				running_task_count.fetch_sub(1);
+			}
+		}
+	}
+
+	inline void AsyncTreeQueue::StopAndWait()
+	{
+		// The tasks drain what they carry and stop, and this thread waits for all of them, because the analysis of the
+		// parser reads what they wrote.
+		stop = true;
+		while (running_task_count.load() != 0)
+		{
+			std::this_thread::yield();
+		}
+
+		// The task context stops the tasks at the end of the trace as well, and a task which it stopped does not drain
+		// the queue, so what is left is analyzed here, on this thread, with the scratch of the first slot.
+		for (;;)
+		{
+			ThreadCPUEventStorage storage{ resource };
+			if (!Take(storage))
+			{
+				break;
+			}
+
+			analyzer(ThreadCPUEventView(storage), 0);
+			Recycle(storage);
+		}
+	}
+
+	// Run the given chunks of an archive on the tasks of the context and wait for them, so a report which is built
+	// from independent items is built by several tasks. The chunks are processed by this thread when the context is
+	// absent or refuses a task, so the caller never waits for a chunk which was not scheduled.
+	inline void RunParallelChunks(
+		Potato::Task::Context* context,
+		std::size_t task_count,
+		std::size_t item_count,
+		Potato::TMP::FunctionRef<void(std::size_t begin, std::size_t end)> run
+	)
+	{
+		if (item_count == 0)
+		{
+			return;
+		}
+
+		if (context == nullptr)
+		{
+			run(0, item_count);
+			return;
+		}
+
+		task_count = std::max<std::size_t>(std::min(task_count, item_count), 1);
+
+		std::atomic<std::size_t> pending{ task_count };
+		std::vector<Potato::Task::Node::Ptr> nodes;
+		nodes.reserve(task_count);
+
+		for (std::size_t index = 0; index < task_count; ++index)
+		{
+			std::size_t const begin = item_count * index / task_count;
+			std::size_t const end = item_count * (index + 1) / task_count;
+
+			nodes.push_back(context->CreateLambdaNodeWithSelf(
+				[&run, &pending, begin, end](Potato::Task::Context&, Potato::Task::Node::Parameter&, Potato::Task::Node&)
+				{
+					run(begin, end);
+					pending.fetch_sub(1);
+				}
+			));
+
+			// A task which the context does not create or does not take is run here, so the chunk is never lost.
+			if (!nodes.back() || !context->Commit(*nodes.back()))
+			{
+				run(begin, end);
+				pending.fetch_sub(1);
+			}
+		}
+
+		while (pending.load() != 0)
+		{
+			std::this_thread::yield();
+		}
 	}
 }

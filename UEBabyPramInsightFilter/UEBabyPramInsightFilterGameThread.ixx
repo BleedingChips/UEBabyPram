@@ -46,12 +46,18 @@ export namespace UEBabyPram::InsightFilter
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		virtual void AllAnalyzeDone() override;
+		// The tasks which analyze the kept frames, see AllAnalyzeDone().
+		virtual void OnTaskContext(Potato::Task::Context& context) override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 		GameThreadParser(Config config = {});
 	
 	protected:
 
 		std::pmr::unsynchronized_pool_resource resource;
+		// The kept frames are analyzed on tasks which run beside the parse thread, so the context they are committed to
+		// and the count of the tasks which fit into it are kept here.
+		Potato::Task::Context* task_context = nullptr;
+		std::size_t analysis_task_count = 1;
 		// The streamer of the context switch events, the blocks of the events are streamed to the listener which every
 		// recorded frame creates for its own time range.
 		ContextSwitchStreamer context_switch_streamer;

@@ -161,6 +161,13 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
+	void GameThreadParser::OnTaskContext(Potato::Task::Context& context)
+	{
+		// The analysis of a kept frame is independent of the other frames, so it is done by the tasks of the context.
+		task_context = &context;
+		analysis_task_count = PrepareTaskThreads(context);
+	}
+
 	void GameThreadParser::AllAnalyzeDone()
 	{
 		Parser::AllAnalyzeDone();
@@ -198,6 +205,11 @@ namespace UEBabyPram::InsightFilter
 					return ThreadCPUEventView::ContextSwitchStatis{ range.Size(), 0 };
 				};
 
+				// The records of the frame are indexed by the name of their event, so an event of the frame is found
+				// in constant time instead of searching the records of the frame for every event: the walk of a frame
+				// carries one record per name, so the search would cost the events of the frame times the names of it.
+				std::unordered_map<std::u8string_view, std::size_t> record_indices;
+
 				std::size_t index_offset = 0;
 				while (index_offset < view.view.size())
 				{
@@ -206,19 +218,18 @@ namespace UEBabyPram::InsightFilter
 					if (current_event)
 					{
 						auto event_spec = events_manager.GetEventSpec(current_event.event_id);
-						auto find = std::find_if(output.begin(), output.end(), [&](CrossFrameEventRecord const& list) {
-							return list.event_name == event_spec.name_view;
-							});
-						if (find != output.end())
+						auto find = record_indices.find(event_spec.name_view);
+						if (find != record_indices.end())
 						{
+							auto& record = output[find->second];
 							auto exclude_time = *view.GetExcludeTime(current_event, context_switch_provider);
-							find->durations += exclude_time.active_time;
-							find->durations_without_context_switch += exclude_time.active_time_without_context_switch;
-							find->count += 1;
+							record.durations += exclude_time.active_time;
+							record.durations_without_context_switch += exclude_time.active_time_without_context_switch;
+							record.count += 1;
 
-							if (find->max_time_range.Size() < current_event.time_range.Size())
+							if (record.max_time_range.Size() < current_event.time_range.Size())
 							{
-								find->max_time_range = current_event.time_range;
+								record.max_time_range = current_event.time_range;
 							}
 						}
 						else {
@@ -230,6 +241,7 @@ namespace UEBabyPram::InsightFilter
 							new_record.event_name = event_spec.name_view;
 							new_record.from_frame_index = frame_index;
 							new_record.max_time_range = current_event.time_range;
+							record_indices.emplace(event_spec.name_view, output.size());
 							output.push_back(new_record);
 						}
 						index_offset = current_event.index_range.Begin() + 1;
@@ -242,11 +254,32 @@ namespace UEBabyPram::InsightFilter
 				};
 
 			longest_frame_records.clear();
-			// The stored frame is read as a view again, it is the source of the time ranges and of the exclude time
-			// of the events of the frame.
-			ThreadCPUEventView view = event_records.begin()->storage;
 
-			StatisRecord(view, longest_frame_records, 0);
+			// The analysis of one frame only reads the frame, so every kept frame is analyzed on its own, and the
+			// results of the frames are merged below.
+			std::vector<std::pmr::vector<CrossFrameEventRecord>> frame_records;
+			frame_records.reserve(event_records.size());
+			for (std::size_t index = 0; index < event_records.size(); ++index)
+			{
+				frame_records.emplace_back(&resource);
+			}
+
+			RunParallelChunks(
+				task_context,
+				analysis_task_count,
+				event_records.size(),
+				[&](std::size_t begin, std::size_t end)
+				{
+					for (std::size_t index = begin; index < end; ++index)
+					{
+						ThreadCPUEventView view = event_records[index].storage;
+						StatisRecord(view, frame_records[index], index);
+					}
+				}
+			);
+
+			// The records of the longest frame are the ones which the first table of the report carries.
+			longest_frame_records = std::move(frame_records[0]);
 
 			// The records are sorted from the longest exclude time to the shortest one, which is the order of the report,
 			// and the ones beyond max_exclude_time_count are dropped.
@@ -261,35 +294,37 @@ namespace UEBabyPram::InsightFilter
 
 			longest_frame_records_in_top.clear();
 
-			std::pmr::vector<CrossFrameEventRecord> temp_cross_frame_record;
+			// The records of the merged list are indexed by the name of their event as well, so the records of a frame
+			// are merged in constant time per record instead of searching the merged list for every one of them.
+			std::unordered_map<std::u8string_view, std::size_t> top_indices;
 
 			for (std::size_t index = 0; index < event_records.size(); ++index)
 			{
-				temp_cross_frame_record.clear();
-				ThreadCPUEventView view = event_records[index].storage;
-				StatisRecord(view, temp_cross_frame_record, index);
+				auto& temp_cross_frame_record = frame_records[index];
 				if (longest_frame_records_in_top.size() == 0)
 				{
 					longest_frame_records_in_top = temp_cross_frame_record;
+					for (std::size_t record_index = 0; record_index < longest_frame_records_in_top.size(); ++record_index)
+					{
+						top_indices.emplace(longest_frame_records_in_top[record_index].event_name, record_index);
+					}
 				}
 				else {
 					for (auto& ite : temp_cross_frame_record)
 					{
-						auto finded = std::find_if(
-							longest_frame_records_in_top.begin(),
-							longest_frame_records_in_top.end(),
-							[&](CrossFrameEventRecord const& record) {
-								return record.event_name == ite.event_name;
-							}
-						);
-						if (finded != longest_frame_records_in_top.end())
+						auto finded = top_indices.find(ite.event_name);
+						if (finded != top_indices.end())
 						{
-							if (finded->durations > ite.durations)
+							// The record of the frame is only reported when it is longer than the one of the merged
+							// list, which the first frame of the name carries: the copy is kept for the same reason
+							// as the one of the list, it does not change the list.
+							if (longest_frame_records_in_top[finded->second].durations > ite.durations)
 							{
-								ite = *finded;
+								ite = longest_frame_records_in_top[finded->second];
 							}
 						}
 						else {
+							top_indices.emplace(ite.event_name, longest_frame_records_in_top.size());
 							longest_frame_records_in_top.emplace_back(ite);
 						}
 					}

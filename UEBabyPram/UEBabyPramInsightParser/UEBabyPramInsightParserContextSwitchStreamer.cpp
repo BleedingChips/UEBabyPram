@@ -26,6 +26,8 @@ namespace UEBabyPram::InsightParser
 		// The event is counted, so a parser tells whether the trace carries the context switch channel at all.
 		context_switch_event_count += 1;
 
+		std::lock_guard lock(stream_mutex);
+
 		auto& stream = GetOrCreateStream(thread_id);
 
 		// The block which is being written is only empty after the whole stream is completed, so the block which the
@@ -60,6 +62,8 @@ namespace UEBabyPram::InsightParser
 
 	auto ContextSwitchStreamer::AddListener(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) -> std::shared_ptr<Listener>
 	{
+		std::lock_guard lock(stream_mutex);
+
 		auto listener = std::make_shared<Listener>(time_range, resource);
 
 		auto& stream = GetOrCreateStream(thread_id);
@@ -105,6 +109,8 @@ namespace UEBabyPram::InsightParser
 
 	void ContextSwitchStreamer::Flush()
 	{
+		std::lock_guard lock(stream_mutex);
+
 		for (auto& stream : thread_streams)
 		{
 			// The block which is being written is completed as well, so the events which are stored after the last
@@ -227,74 +233,85 @@ namespace UEBabyPram::InsightParser
 		return begin == 0 ? 0 : (begin - 1) * check_point_event_interval;
 	}
 
-	auto ContextSwitchStreamer::Listener::GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const -> Statis
+	void ContextSwitchStreamer::Listener::BuildPrefixEntries() const
 	{
-		DurationSec active_time = DurationSec::zero();
-		std::size_t switch_count = 0;
-
-		// The blocks are collected in the order of the stream. A listener which collects many blocks finds the first
-		// block which can carry time of the range by a binary search, a listener which collects only a few of them is
-		// walked linearly, which is cheaper than the search.
-		auto block_begin = blocks.begin();
-		if (blocks.size() >= 16)
+		// The events of every collected block are flattened in the order of the stream, and the time which the events
+		// before an event cover is recorded with it, so the time of a range is the difference of two of them.
+		std::size_t event_count = 0;
+		for (auto const& block : blocks)
 		{
-			block_begin = std::lower_bound(
-				blocks.begin(),
-				blocks.end(),
-				time_range.Begin(),
-				[](std::shared_ptr<EventBlock const> const& block, DurationSec begin)
-				{
-					// The first block whose end is not before the beginning of the range can carry time of the range.
-					return block->time_range.End() < begin;
-				}
-			);
+			event_count += block->event_count;
 		}
 
-		for (auto block_ite = block_begin; block_ite != blocks.end(); ++block_ite)
+		prefix_entries.clear();
+		prefix_entries.reserve(event_count);
+
+		DurationSec covered_time = DurationSec::zero();
+		for (auto const& block : blocks)
 		{
-			auto const& block = *block_ite;
-
-			// The blocks are ordered, so a block which begins after the range ends makes every block which follows
-			// begin after the range as well.
-			if (block->time_range.Begin() > time_range.End())
-			{
-				break;
-			}
-
-			// A block which is entirely out of the range carries no event of the range, so it is skipped.
-			if (block->time_range.IsDisjoint(time_range))
-			{
-				continue;
-			}
-
-			// The check points of the block locate the first event which can carry time of the range, so the events
-			// which end before the range are skipped without walking them.
-			std::size_t begin_index = block->LocateFirstEventIndex(time_range.Begin());
-
-			for (std::size_t index = begin_index; index < block->event_count; ++index)
+			for (std::size_t index = 0; index < block->event_count; ++index)
 			{
 				auto const& event = block->events[index];
-				auto begin = std::max(event.active_time_range.Begin(), time_range.Begin());
-				auto end = std::min(event.active_time_range.End(), time_range.End());
-
-				// The event is counted when its range reaches the range of the analysis, an event which only touches
-				// the boundary of the range has no time inside it, but it is a context switch of the range anyway.
-				if (end >= begin)
-				{
-					active_time += end - begin;
-					switch_count += 1;
-				}
+				prefix_entries.push_back(PrefixEntry{ event.active_time_range, covered_time });
+				covered_time += event.active_time_range.Size();
 			}
 		}
+	}
+
+	auto ContextSwitchStreamer::Listener::GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const -> Statis
+	{
+		// The events of the blocks are only flattened once, when the first range is asked.
+		std::call_once(prefix_once, [this]() { BuildPrefixEntries(); });
+
+		// The first event whose range reaches the beginning of the range is the first one which can carry time of it:
+		// the events are in the order of the stream, and the range of an event does not overlap the next one.
+		auto const begin_ite = std::lower_bound(
+			prefix_entries.begin(),
+			prefix_entries.end(),
+			time_range.Begin(),
+			[](PrefixEntry const& entry, DurationSec begin)
+			{
+				return entry.event_time_range.End() < begin;
+			}
+		);
+
+		// The events which begin after the end of the range can not carry time of it, so the scan stops at the first
+		// one of them.
+		auto const end_ite = std::upper_bound(
+			begin_ite,
+			prefix_entries.end(),
+			time_range.End(),
+			[](DurationSec end, PrefixEntry const& entry)
+			{
+				return end < entry.event_time_range.Begin();
+			}
+		);
 
 		// A range which carries no collected context switch event is a range in which the thread was on the CPU, so
 		// the time which it spent on the CPU is the whole range.
-		if (switch_count == 0)
+		if (begin_ite == end_ite)
 		{
 			return Statis{ time_range.Size(), 0 };
 		}
 
-		return Statis{ active_time, switch_count };
+		// The events between the two are inside the range, and the two at its ends are cut to it: an event which only
+		// touches the boundary of the range adds no time, but it is a context switch of the range anyway.
+		auto const& first = *begin_ite;
+		auto const& last = *(end_ite - 1);
+
+		DurationSec active_time = last.covered_time + last.event_time_range.Size() - first.covered_time;
+
+		if (first.event_time_range.Begin() < time_range.Begin())
+		{
+			active_time -= time_range.Begin() - first.event_time_range.Begin();
+		}
+
+		if (last.event_time_range.End() > time_range.End())
+		{
+			active_time -= last.event_time_range.End() - time_range.End();
+		}
+
+		return Statis{ active_time, static_cast<std::size_t>(end_ite - begin_ite) };
 	}
 
 	auto ContextSwitchStreamer::GetRetainedTimeSpan(ThreadStream const& stream) const -> DurationSec

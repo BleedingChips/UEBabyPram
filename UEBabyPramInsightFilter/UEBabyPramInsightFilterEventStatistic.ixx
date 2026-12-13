@@ -26,10 +26,28 @@ export namespace UEBabyPram::InsightFilter
 	// and the C conditions only select the matches.
 	//
 	// One stack tree is analyzed in two steps: MatchOccurrences() collapses the nested matches of the tree into the
-	// occurrences which are counted, and CollectStatistics() accumulates every occurrence directly into the statistic
-	// of the name of its event. The statistics of a query are kept by EventStatisticMap, keyed by the event name which
-	// the event manager stores for the id, and a merged element keys its single name (see merged_event_names), so no
+	// occurrences which are counted, and the recording accumulates every occurrence directly into the statistic of the
+	// name of its event. The statistics of a query are kept by EventStatisticMap, keyed by the event name which the
+	// event manager stores for the id, and a merged element keys its single name (see merged_event_names), so no
 	// statistic is merged by name after the analysis.
+	//
+	// The tree is analyzed by two stages of tasks which run beside the thread which parses the trace, so a tree never
+	// blocks the parse loop:
+	//
+	// - OnCPUStackTree() only tests the thread and the time of the queries, and it copies the tree into a
+	//   ThreadCPUEventStorage, which is what makes it outlive the storage of the analysis, and puts it into the queue
+	//   of the matching stage. It returns at once.
+	// - AsyncQueryMatchingFunction() consumes the stored trees, matches them, and resolves the name and the exclude
+	//   time of every occurrence while the events of the tree are alive. The occurrences are grouped by the recording
+	//   task which owns the shard of their name (see GetStatisticShard), and handed to the queue of that task, together
+	//   with the identity of the tree and its time range.
+	// - AsyncOrrcuenceFunction() consumes the occurrences of the shard which it owns and accumulates them into its
+	//   statistics, so a statistic is only written by one task.
+	//
+	// Every stage is one primary task and several secondary tasks, and both of the stages are scheduled once: the
+	// primary task commits itself again without a delay after every call, and a secondary task commits itself after a
+	// short delay, so the pipeline is drained eagerly while the idle secondary tasks do not spin. Both of the stages
+	// are asked to finish at the end of the analysis, which waits for them (see AllAnalyzeDone).
 	//
 	// The matches of one query inside one tree are collapsed first: two matches of the same event whose time ranges
 	// overlap are the same call, so only the longest of them is counted. The matches of two queries are never compared.
@@ -81,8 +99,8 @@ export namespace UEBabyPram::InsightFilter
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
 		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map. The map keeps
-		// it by a shared pointer, so the statistic of a name never moves once it is created and a reader may hold the
-		// statistic of a map which is still being filled.
+		// it by a shared pointer, so the statistic of a name never moves once it is created, and the shard of its name
+		// is what makes one recording task the only writer of it, so no lock is needed to record an occurrence.
 		struct EventStatistic
 		{
 			// One bucket of the histogram of the duration of the single occurrence.
@@ -144,13 +162,32 @@ export namespace UEBabyPram::InsightFilter
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
 		// merged_event_names), so the ids which carry the same name share one statistic while the trees are analyzed.
 		// A statistic is held by a shared pointer, so it is created once per name and is never moved by the map.
-		using EventStatisticMap = std::pmr::map<std::u8string_view, std::shared_ptr<EventStatistic>>;
+		using EventStatisticMap = std::map<std::u8string_view, std::shared_ptr<EventStatistic>>;
+		// The statistics of one recording task, keyed by the id of the event: the name of an id is resolved when the analysis is
+		// done (see AllAnalyzeDone), so the analysis of a tree does not depend on the order in which the names are discovered.
+		using EventStatisticIdMap = std::map<EventID, std::shared_ptr<EventStatistic>>;
 
-		// One occurrence of the stack tree which the query system matched: the event and the query.
+		// One occurrence of the stack tree which the query system matched: the event and the query. The exclude time is
+		// read from the tree while the tree is being matched, so the recording of the occurrences does not need the
+		// events of the tree any more, and the name of the statistic is resolved when the analysis is done.
 		struct Occurrence
 		{
 			ThreadCPUEventView::EventView event_view;
 			std::size_t query_index = 0;
+			// The time of the event without the time which its child events took.
+			DurationSec exclude_time = DurationSec::zero();
+		};
+
+		// The occurrences of one matched stack tree, which is what the matching task hands to the recording task. The
+		// duration of an occurrence is read from its own time range, and the tree is only described by its identity
+		// and by its time range, so the events of the tree do not have to be carried to the recording.
+		struct OccurrenceStorage
+		{
+			ThreadID thread_id;
+			ThreadSystemID system_thread_id;
+			// The whole time range of the tree, which the listener of its context switch events is created with.
+			Potato::Misc::IndexSpan<DurationSec> time_range;
+			std::vector<Occurrence> occurrences;
 		};
 
 		EventStatisticParser(Config config = {});
@@ -174,14 +211,22 @@ export namespace UEBabyPram::InsightFilter
 		struct QueryMatchingContext
 		{
 			QueryMatchingContext(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: candidate_occurrences(resource), find_stack(resource) {}
+				: candidate_occurrences(resource), find_stack(resource), matched_occurrences(resource) {}
 
 			std::pmr::vector<Occurrence> candidate_occurrences;
 			std::pmr::vector<ThreadCPUEventView::FindResult> find_stack;
+			// The occurrences of the tree which is being matched, which are collapsed into the storage of the tree.
+			std::pmr::vector<Occurrence> matched_occurrences;
 		};
 
-		virtual void AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
-		virtual void AsyncOrrcuenceFunction(Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		// The matching stage is one primary task and several secondary tasks: every one of them consumes the stored
+		// trees itself, and a call which finds nothing is re-triggered at once by the primary task and after a short
+		// delay by a secondary task, so the pipeline is drained eagerly while the secondary tasks do not spin.
+		virtual void AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		// The recording stage is one primary task and several secondary tasks as well, and every one of them owns one
+		// shard of the statistics (see GetStatisticShard): a task only records the occurrences of the queue of its
+		// shard, so the statistics are only written by the one task which owns them.
+		virtual void AsyncOrrcuenceFunction(std::size_t shard_index, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()
@@ -212,17 +257,57 @@ export namespace UEBabyPram::InsightFilter
 			QueryMatchingContext& context,
 			std::pmr::vector<Occurrence>& matched_occurrences
 		);
-		// Accumulate the occurrences of one stack tree directly into the statistics of the names of their events.
-		void CollectStatistics(ThreadCPUEventView event_scope, std::span<Occurrence const> matched_occurrences);
+		// Accumulate the occurrences of one shard of one matched stack tree into the statistics of the names of their
+		// events. The tree is only carried by the identity of its thread and by its time range, because the exclude
+		// time and the name of every occurrence are read while the tree is matched (see Occurrence).
+		void RecordOccurrences(OccurrenceStorage& storage, std::size_t shard_index);
 
-		// Find or create the statistic of one event of one query, nullptr when the event carries no name, so it is not
-		// counted. A merged element keys its single name, any other element keys the name which the event manager
-		// stores for the id.
-		EventStatistic* GetEventStatistic(std::size_t query_index, EventID id);
+		// Match one stored tree: the matches are collapsed, the exclude time and the name of every occurrence are read
+		// from the tree, and the occurrences are grouped by the shard of their statistic into the storages of the
+		// recording tasks, which is what lets the events of the tree be dropped before the recording runs. False is
+		// returned when the tree carries no occurrence which has to be recorded, and the walk context is the scratch
+		// of the walk, so it is reused for every tree.
+		bool MatchEventStorage(
+			ThreadCPUEventStorage& event_storage,
+			QueryMatchingContext& walk_context,
+			std::span<OccurrenceStorage> shard_storages
+		);
+
+		// The name which the statistic of an occurrence is keyed by: the single name of the merged element of the
+		// query, or the name which the event manager published for the id. It is empty when the event carries no name,
+		// The recording task which owns the statistic of the id: the id modulo the count of the recording tasks, so the same
+		// id always lands in the same task and a statistic has one writer.
+		std::size_t GetStatisticShard(std::size_t event_id) const;
+		// Find or create the statistic of one event id in the map of the shard of its recording task, which no other task
+		// touches, so the map and the statistic are written without a lock.
+		EventStatistic* GetEventStatistic(std::size_t query_index, std::size_t shard_index, EventID id);
+		// Combine two statistics of the same name, which the deferred name resolution may produce when the name is carried by
+		// several ids: the counts, the totals and the samples of the two are added, and the top N of the pair is kept.
+		void MergeEventStatistic(EventStatistic& target, EventStatistic& source);
+
+		// Give every query one statistics map per recording task (see GetStatisticShard), and merge them back into
+		// event_statistics when the analysis is done, which is the map which the report reads.
+		void ResizeStatisticShards();
+		void MergeStatisticShards();
+
+		// Build the values of one statistic which are built from its whole count: the top N, the median, the standard
+		// deviation, the histogram and the statistics of the game frames. The statistics do not share anything, so
+		// they are built by several tasks when the analysis is archived (see ArchiveStatistics).
+		void BuildStatistic(EventStatistic& statistic);
+		// Archive every statistic with the tasks of the task context, or with this thread when it carries none, and
+		// wait for the tasks which were taken.
+		void ArchiveStatistics();
+
+		// Analyze what the tasks did not consume before they stopped, on the thread which ends the analysis: the trees
+		// which are still stored are matched and recorded here, and the occurrences which are still queued are recorded
+		// as well. The task context stops every task at the end of the trace, so without this the occurrences which the
+		// matching tasks produced before they stopped would be lost.
+		void FinishPendingAnalysis();
+
 		// Record one occurrence of the statistic: the count, the total duration, the total exclude time, the sample
 		// which the median and the standard deviation are built from, and the buffered top N.
 		void RecordEventOccurrence(
-			ThreadCPUEventView event_scope,
+			ThreadID thread_id,
 			ThreadCPUEventView::EventView event_view,
 			DurationSec exclude_time,
 			EventStatistic& statistic,
@@ -245,6 +330,13 @@ export namespace UEBabyPram::InsightFilter
 		std::wstring FormatQueryText(std::size_t query_index) const;
 
 		std::pmr::unsynchronized_pool_resource resource;
+
+		// The analysis is split into tasks which run beside the thread which parses the trace (see OnCPUStackTree and
+		// the two async functions below), so the memory which those tasks allocate is taken from a pool of its own:
+		// the pool of the parse thread is not synchronized, and a statistic, its samples and the listeners of the
+		// context switch events are created and used by both of the threads.
+		std::pmr::synchronized_pool_resource shared_resource;
+
 		// The streamer of the context switch events, the events of a thread are streamed to the listeners which the
 		// occurrences create, and an occurrence reads the time which its thread spent out of the CPU from them.
 		ContextSwitchStreamer context_switch_streamer;
@@ -259,39 +351,78 @@ export namespace UEBabyPram::InsightFilter
 		// Whether the listener of the context switch events is shared by the stack trees of one thread: it is set when
 		// a query matches every event and carries no time condition, so one listener of the whole trace is enough.
 		bool share_context_switch_listener_by_thread = false;
-		// The listener of every thread which is shared by its stack trees, keyed by the thread id.
+		// The listener of every thread which is shared by its stack trees, keyed by the thread id. The recording tasks
+		// share the listeners of the threads, so the map is guarded by this lock.
+		std::mutex thread_context_switch_listener_mutex;
 		std::map<ThreadID, std::shared_ptr<ContextSwitchStreamer::Listener>> thread_context_switch_listeners;
-		// The statistics of every query, the vector is indexed by the query index and the map of a query is keyed by
-		// the name of the event, so the map is complete after the analysis and nothing is merged by name there.
-		std::pmr::vector<EventStatisticMap> event_statistics;
+		// The statistics of every query, split by the recording task which fills them (see GetStatisticShard): the
+		// shard is indexed by the recording task, and its map is keyed by the name of the event, so the map and the
+		// statistics of a shard are only written by the one task which owns it. The shards are merged into
+		// event_statistics when the analysis is done, which is the map which the report reads.
+		std::vector<std::vector<EventStatisticIdMap>> sharded_event_statistics;
+		std::vector<EventStatisticMap> event_statistics;
 		// The name of the merged statistic of every query, empty for a query which does not merge its events. The key
 		// of a merged statistic is a view of it, so the names are built once in the constructor and never changed.
 		std::pmr::vector<std::pmr::u8string> merged_event_names;
-		// The scratch storage of the match walk of the trees which this parser analyzes, it is reused for every tree.
+		// The scratch storage of the match walk of the trees which the analysis drains itself, it is reused for every
+		// tree; a matching task keeps its own context (see QueryMatchingContext).
 		QueryMatchingContext query_matching_context;
-		// The occurrences of the current stack tree after the nested matches are collapsed, in the order of the query.
-		std::pmr::vector<Occurrence> matched_occurrences;
 
-		std::atomic_bool analyze_done;
-		std::atomic_bool recorded_done;
+		// The analysis runs on several tasks of every stage, and it archives the statistics on several tasks as well:
+		// this is the largest count of tasks of one stage, which is also the count of the shards of the statistics.
+		static constexpr std::size_t max_stage_task_count = 4;
 
+		// How many tasks every stage runs on, see OnTaskContext.
+		std::size_t matching_task_count = 1;
+		std::size_t recording_task_count = 1;
+
+		std::atomic_bool analyze_done{ true };
+		std::atomic_bool recorded_done{ true };
+		// The parse thread asks the tasks to finish: they drain what they still carry, mark themselves done and stop
+		// re-committing themselves, and the end of the analysis waits for both of the stages.
+		std::atomic_bool stop_async{ false };
+
+		// How many tasks of a stage still run: the stage is done when the last of them stops.
+		std::atomic<std::size_t> running_matching_task_count{ 0 };
+		std::atomic<std::size_t> running_recording_task_count{ 0 };
+		// How many archiving tasks still run, see ArchiveStatistics.
+		std::atomic<std::size_t> running_archive_task_count{ 0 };
+
+		void RetireMatchingTask();
+		void RetireRecordingTask();
+
+		// The context which the tasks are committed to, and the nodes of the tasks: the parser keeps them, because the
+		// task context only queues a node, so a node which commits itself has to outlive the call which created it.
+		Potato::Task::Context* task_context = nullptr;
+		std::vector<Potato::Task::Node::Ptr> async_nodes;
+		std::vector<Potato::Task::Node::Ptr> archive_nodes;
+
+		// The trees which the parse thread stored and which the matching tasks have not consumed yet, and the storages
+		// which are empty and can be filled again, so a tree does not allocate its storage every time.
 		std::mutex reused_mutex;
 		std::vector<ThreadCPUEventStorage> reused_event_storage;
 
-		struct OccurrenceStorage
-		{
-			ThreadID thread_id;
-			ThreadSystemID system_thread_id;
-			std::vector<Occurrence> occurrences;
-		};
-
 		std::mutex event_view_mutex;
-		std::vector<ThreadCPUEventStorage> pending_event_storage;
-		std::vector<OccurrenceStorage> reused_occurrence_storage;
-		std::size_t current_thread = 1;
+		// The trees which the parse thread stored and which the matching tasks have not consumed yet. The queue is a
+		// deque, because a matching task takes the trees from its front one by one in the order of the parse loop.
+		std::deque<ThreadCPUEventStorage> pending_event_storage;
 
-		std::mutex occurrence_mutex;
-		std::vector<OccurrenceStorage> pending_occurrence_storage;
+		// The occurrences which the matching tasks produced, one queue per recording task: a matching task puts an
+		// occurrence into the queue of the task which owns the shard of its statistic, so a queue is read by one task.
+		std::array<std::mutex, max_stage_task_count> occurrence_mutexes;
+		std::array<std::deque<OccurrenceStorage>, max_stage_task_count> pending_occurrence_storage;
+		std::array<std::deque<OccurrenceStorage>, max_stage_task_count> reused_occurrence_storage;
+
+		// The query system and the names of the events are written by the parse thread while the tasks read them, so
+		// both of them are guarded: the queries are read by the quick test of every tree and by the match walk, the
+		// names are read by the matching of every tree. The guards are mutable, because the quick test is asked by the
+		// engine through a const interface.
+		mutable std::shared_mutex query_mutex;
+		mutable std::shared_mutex event_name_mutex;
+		// The name which the event manager stored for the id, which is published here when the event is discovered.
+		// The manager itself is only written by the parse thread, so a task reads the name of an event from this map
+		// instead of the manager. The names point into the blocks of the manager, which never move.
+		std::pmr::map<EventID, std::u8string_view> event_names;
 
 		std::size_t top_count = 5;
 		// The count of the buffered occurrences which triggers a sort and a trim: top_count plus the slack, which is

@@ -35,18 +35,58 @@ namespace UEBabyPram::InsightFilter
 			return pattern;
 		}
 
+		using TopOccurrenceVector = std::pmr::vector<EventStatisticParser::TopEventOccurrence>;
+
+		// The order of the buffered top occurrences: the longest occurrence first, and the occurrences of the same
+		// duration in the order of their time range. The durations of two occurrences are often equal, so the time range
+		// is what makes the top N of an event independent of the order in which the recording tasks produced them.
+		bool IsLongerTopOccurrence(EventStatisticParser::TopEventOccurrence const& left, EventStatisticParser::TopEventOccurrence const& right)
+		{
+			if (left.time_range.Size() != right.time_range.Size())
+			{
+				return left.time_range.Size() > right.time_range.Size();
+			}
+
+			if (left.time_range.Begin() != right.time_range.Begin())
+			{
+				return left.time_range.Begin() < right.time_range.Begin();
+			}
+
+			return left.time_range.End() < right.time_range.End();
+		}
+
+		// Sort the buffer from the longest occurrence to the shortest one, drop the occurrences beyond count and return
+		// the duration of the shortest kept one, which is the duration which a later occurrence has to reach to enter
+		// the buffer, or 0 when nothing is kept.
+		DurationSec TrimTopOccurrences(TopOccurrenceVector& occurrences, std::size_t count)
+		{
+			if (occurrences.empty())
+			{
+				return DurationSec::zero();
+			}
+
+			std::sort(occurrences.begin(), occurrences.end(), IsLongerTopOccurrence);
+
+			if (occurrences.size() > count)
+			{
+				occurrences.erase(occurrences.begin() + count, occurrences.end());
+			}
+
+			return occurrences.back().time_range.Size();
+		}
+
 	}
 
 	EventStatisticParser::EventStatisticParser(Config in_config)
 		: resource(in_config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &resource })
+		, shared_resource(in_config.resource)
+		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &shared_resource })
 		, game_frame_recoder(GameFrameRecoder::Config{ &resource })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ std::move(in_config.queries), &resource })
-		, event_statistics(&resource)
 		, merged_event_names(&resource)
 		, query_matching_context(&resource)
-		, matched_occurrences(&resource)
+		, event_names(&resource)
 		, top_count(in_config.top_count)
 		, top_occurrence_buffer_limit(GetTopNBufferLimit(in_config.top_count))
 		, duration_bucket_count(in_config.duration_bucket_count)
@@ -69,11 +109,15 @@ namespace UEBabyPram::InsightFilter
 			}
 		}
 
-		// Every query carries one statistic map, the elements allocate from the resource as well.
+		// Every query carries one statistic map, which is split by the recording tasks when the task context is given
+		// (see OnTaskContext), and one task fills it until then.
 		event_statistics.reserve(queries.size());
+		sharded_event_statistics.reserve(queries.size());
 		for (std::size_t index = 0; index < queries.size(); ++index)
 		{
 			event_statistics.emplace_back();
+			sharded_event_statistics.emplace_back();
+			sharded_event_statistics.back().emplace_back();
 		}
 
 		// The name of the merged statistic of a query is the key of its single statistic and the name which the report
@@ -106,8 +150,12 @@ namespace UEBabyPram::InsightFilter
 
 	void EventStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
-		// The thread condition of every query is resolved from the name of the thread once.
-		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+		// The thread condition of every query is resolved from the name of the thread once, and the resolution is
+		// guarded because the matching task reads the queries of the same system.
+		{
+			std::unique_lock lock(query_mutex);
+			query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+		}
 
 		// The frames of the game thread are only collected in the detailed mode.
 		if (detailed)
@@ -125,7 +173,17 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		query_mapping.AddEvent(id, event_name);
+		// The event is handed to the queries, and the name which the manager stored for it is published for the
+		// recording task, which only reads the names of the events and never the manager itself.
+		{
+			std::unique_lock lock(query_mutex);
+			query_mapping.AddEvent(id, event_name);
+		}
+
+		{
+			std::unique_lock lock(event_name_mutex);
+			event_names.try_emplace(id, events_manager.GetEventSpec(id).name_view);
+		}
 
 		// The frame which an event begins is only recorded in the detailed mode, see OnThreadDiscovered.
 		if (detailed)
@@ -149,7 +207,15 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		query_mapping.AddEvent(id, event_name);
+		{
+			std::unique_lock lock(query_mutex);
+			query_mapping.AddEvent(id, event_name);
+		}
+
+		{
+			std::unique_lock lock(event_name_mutex);
+			event_names.try_emplace(id, events_manager.GetEventSpec(id).name_view);
+		}
 
 		// The frame which an event begins is only recorded in the detailed mode, see OnThreadDiscovered.
 		if (detailed)
@@ -173,7 +239,13 @@ namespace UEBabyPram::InsightFilter
 		// A query which carries no thread condition counts every thread, so a thread which no query matches carries no
 		// event which has to be counted. The game thread is analyzed as well in the detailed mode, because the frames
 		// which the occurrences are grouped by are its stack trees.
-		return query_mapping.IsThreadMatched(thread_id)
+		bool is_thread_matched = false;
+		{
+			std::shared_lock lock(query_mutex);
+			is_thread_matched = query_mapping.IsThreadMatched(thread_id);
+		}
+
+		return is_thread_matched
 			|| (detailed && game_frame_recoder.IsGameThread(thread_id));
 	}
 
@@ -193,11 +265,21 @@ namespace UEBabyPram::InsightFilter
 	{
 		// Only the threads which a query counts are streamed, the others carry no time which is read.
 		auto thread_info = GetThreadInfo(thread_id);
-		if (!thread_info || !query_mapping.IsThreadMatched(thread_info->thread_id))
+		if (!thread_info)
 		{
 			return;
 		}
 
+		{
+			std::shared_lock lock(query_mutex);
+			if (!query_mapping.IsThreadMatched(thread_info->thread_id))
+			{
+				return;
+			}
+		}
+
+		// The streamer is fed by this thread while the recording task creates the listeners of the trees which it
+		// counts, so the streamer guards its own streams.
 		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
 	}
 
@@ -210,9 +292,41 @@ namespace UEBabyPram::InsightFilter
 			game_frame_recoder.OnCPUStackTree(event_scope);
 		}
 
-		// Collapse the matches of the tree into the occurrences which have to be counted, and accumulate them.
-		MatchOccurrences(event_scope, query_mapping, query_matching_context, matched_occurrences);
-		CollectStatistics(event_scope, matched_occurrences);
+		// The quick test of the analysis: a tree of a thread which no query counts, or in a time range which no query
+		// counts, carries no occurrence, so it is dropped before its events are copied.
+		auto time_range = event_scope.GetTimeRange();
+		if (!time_range)
+		{
+			return;
+		}
+
+		{
+			std::shared_lock lock(query_mutex);
+			if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
+			{
+				return;
+			}
+		}
+
+		// The view of the tree only points into the storage of the analysis, which is reused as soon as the tree is
+		// analyzed, so the tree is copied into a storage, and the matching task is the one which reads it. The storage
+		// of a tree which was analyzed is filled again instead of being created again.
+		ThreadCPUEventStorage event_storage{ &shared_resource };
+		{
+			std::lock_guard lock(reused_mutex);
+			if (!reused_event_storage.empty())
+			{
+				event_storage = std::move(reused_event_storage.back());
+				reused_event_storage.pop_back();
+			}
+		}
+
+		event_storage.Assign(event_scope);
+
+		{
+			std::lock_guard lock(event_view_mutex);
+			pending_event_storage.push_back(std::move(event_storage));
+		}
 	}
 
 	void EventStatisticParser::MatchOccurrences(
@@ -315,102 +429,182 @@ namespace UEBabyPram::InsightFilter
 		append_candidates();
 	}
 
-	void EventStatisticParser::CollectStatistics(ThreadCPUEventView event_scope, std::span<Occurrence const> matched_occurrences)
+	bool EventStatisticParser::MatchEventStorage(
+		ThreadCPUEventStorage& event_storage,
+		QueryMatchingContext& walk_context,
+		std::span<OccurrenceStorage> shard_storages
+	)
 	{
-		// The listener is created once for every thread when a query matches every event without a time condition, and
-		// once for every stack tree otherwise, so the events of the thread are collected once instead of once per
-		// occurrence.
-		std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
-		if (top_count != 0 && !matched_occurrences.empty())
-		{
-			if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info)
-			{
-				if (share_context_switch_listener_by_thread)
-				{
-					auto found = thread_context_switch_listeners.find(event_scope.thread_id);
-					if (found == thread_context_switch_listeners.end())
-					{
-						found = thread_context_switch_listeners.emplace(
-							event_scope.thread_id,
-							context_switch_streamer.AddListener(
-								thread_info->thread_system_id,
-								Potato::Misc::IndexSpan<DurationSec>{
-									DurationSec::zero(),
-									DurationSec{ std::numeric_limits<double>::max() }
-								}
-							)
-						).first;
-					}
+		ThreadCPUEventView event_scope = event_storage;
 
-					context_switch_listener = found->second;
-				}
-				else if (auto tree_time_range = event_scope.GetTimeRange(); tree_time_range)
-				{
-					context_switch_listener = context_switch_streamer.AddListener(
-						thread_info->thread_system_id,
-						*tree_time_range
-					);
-				}
+		for (auto& shard_storage : shard_storages)
+		{
+			shard_storage.occurrences.clear();
+		}
+
+		auto time_range = event_scope.GetTimeRange();
+		if (!time_range)
+		{
+			return false;
+		}
+
+		// The walk only reads the query system, so it holds the shared lock of the queries, which the parse thread
+		// takes while it resolves a discovered event.
+		{
+			std::shared_lock lock(query_mutex);
+			MatchOccurrences(event_scope, query_mapping, walk_context, walk_context.matched_occurrences);
+		}
+
+		if (walk_context.matched_occurrences.empty())
+		{
+			return false;
+		}
+
+		// The exclude time of an occurrence is the time of its subtree without the time of its child events, and it is
+		// read here, while the events of the tree are alive, so the recording of the occurrences does not need them. The
+		// occurrences are grouped by the shard of their event id, which is the recording task which records them; the
+		// name of the statistic is resolved when the analysis is done, so nothing here depends on the discovery order.
+		bool has_occurrence = false;
+		for (auto& occurrence : walk_context.matched_occurrences)
+		{
+			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence.event_view); exclude_statistic)
+			{
+				occurrence.exclude_time = exclude_statistic->active_time;
+			}
+
+			shard_storages[GetStatisticShard(occurrence.event_view.event_id.id)].occurrences.push_back(occurrence);
+			has_occurrence = true;
+		}
+
+		if (!has_occurrence)
+		{
+			return false;
+		}
+
+		// The identity and the time range of the tree are carried by every shard which records an occurrence of it,
+		// because the listener of the context switch events of a shard is created with the range of the tree.
+		for (auto& shard_storage : shard_storages)
+		{
+			if (!shard_storage.occurrences.empty())
+			{
+				shard_storage.thread_id = event_scope.thread_id;
+				shard_storage.system_thread_id = event_scope.system_thread_id;
+				shard_storage.time_range = *time_range;
 			}
 		}
 
-		// The exclude time of an occurrence is the time of its subtree without the time of its child events.
-		for (auto const& occurrence : matched_occurrences)
-		{
-			DurationSec exclude_time = DurationSec::zero();
-			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence.event_view); exclude_statistic)
-			{
-				exclude_time = exclude_statistic->active_time;
-			}
+		return true;
+	}
 
-			// An event whose spec is not discovered carries no name, so it is not counted.
-			EventStatistic* statistic = GetEventStatistic(occurrence.query_index, occurrence.event_view.event_id);
+	std::size_t EventStatisticParser::GetStatisticShard(std::size_t event_id) const
+	{
+		// The id of the event decides the recording task which records it, so the same id always lands in the same
+		// shard and its statistic has one writer.
+		return recording_task_count <= 1 ? 0 : event_id % recording_task_count;
+	}
+
+	void EventStatisticParser::RecordOccurrences(OccurrenceStorage& storage, std::size_t shard_index)
+	{
+		// The listener is created once for every thread when a query matches every event without a time condition, and
+		// once for every stack tree otherwise, so the events of the thread are collected once instead of once per
+		// occurrence. The listeners of the threads are shared by the recording tasks, so the map which keeps them is
+		// only read and written under its lock.
+		std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
+		if (top_count != 0 && !storage.occurrences.empty())
+		{
+			if (share_context_switch_listener_by_thread)
+			{
+				std::lock_guard lock(thread_context_switch_listener_mutex);
+				auto found = thread_context_switch_listeners.find(storage.thread_id);
+				if (found == thread_context_switch_listeners.end())
+				{
+					found = thread_context_switch_listeners.emplace(
+						storage.thread_id,
+						context_switch_streamer.AddListener(
+							storage.system_thread_id,
+							Potato::Misc::IndexSpan<DurationSec>{
+								DurationSec::zero(),
+								DurationSec{ std::numeric_limits<double>::max() }
+							}
+						)
+					).first;
+				}
+
+				context_switch_listener = found->second;
+			}
+			else {
+				context_switch_listener = context_switch_streamer.AddListener(
+					storage.system_thread_id,
+					storage.time_range
+				);
+			}
+		}
+
+		for (auto const& occurrence : storage.occurrences)
+		{
+			EventStatistic* statistic = GetEventStatistic(occurrence.query_index, shard_index, occurrence.event_view.event_id);
 			if (statistic == nullptr)
 			{
 				continue;
 			}
 
-			RecordEventOccurrence(event_scope, occurrence.event_view, exclude_time, *statistic, context_switch_listener);
+			RecordEventOccurrence(storage.thread_id, occurrence.event_view, occurrence.exclude_time, *statistic, context_switch_listener);
 		}
 	}
 
-	EventStatisticParser::EventStatistic* EventStatisticParser::GetEventStatistic(std::size_t query_index, EventID id)
+	EventStatisticParser::EventStatistic* EventStatisticParser::GetEventStatistic(std::size_t query_index, std::size_t shard_index, EventID id)
 	{
-		auto const& query = query_mapping.GetQueries()[query_index];
-		auto& statistics = event_statistics[query_index];
+		// The map of the shard is only written by the recording task which owns it, so neither the map nor the
+		// statistic which it holds needs a lock.
+		auto& statistics = sharded_event_statistics[query_index][shard_index];
 
-		// A merged element keys the single name of the query, so every id of it lands in the same statistic. Any other
-		// element keys the name which the event manager stores for the id.
-		std::u8string_view event_name;
-		if (IsMergedKind(query.node.kind))
-		{
-			event_name = merged_event_names[query_index];
-		}
-		else {
-			auto event_spec = events_manager.GetEventSpec(id);
-			if (!event_spec || event_spec.name_view.empty())
-			{
-				return nullptr;
-			}
-			event_name = event_spec.name_view;
-		}
-
-		// The statistic is created once per name and kept by a shared pointer, so the map never moves it while the
-		// trees are analyzed.
-		auto found = statistics.find(event_name);
+		// The statistic is created once per id and kept by a shared pointer, so the map never moves it while the
+		// trees are analyzed, and the ids which carry the same name are combined when the analysis is done.
+		auto found = statistics.find(id);
 		if (found == statistics.end())
 		{
 			found = statistics.emplace(
-				event_name,
-				std::allocate_shared<EventStatistic>(std::pmr::polymorphic_allocator<EventStatistic>{ &resource }, &resource)
+				id,
+				std::allocate_shared<EventStatistic>(std::pmr::polymorphic_allocator<EventStatistic>{ &shared_resource }, &shared_resource)
 			).first;
 		}
 
 		return found->second.get();
 	}
 
+	void EventStatisticParser::MergeEventStatistic(EventStatistic& target, EventStatistic& source)
+	{
+		// Two statistics are only merged when the same name is carried by several ids, which the deferred name
+		// resolution of the analysis produces: the counts, the totals and the samples are added, and the buffer of the
+		// top N is combined and cut back to the longest occurrences.
+		target.count += source.count;
+		target.total_duration += source.total_duration;
+		target.total_exclude_time += source.total_exclude_time;
+
+		target.durations.insert(target.durations.end(), source.durations.begin(), source.durations.end());
+		target.occurrence_time_ranges.insert(
+			target.occurrence_time_ranges.end(),
+			source.occurrence_time_ranges.begin(),
+			source.occurrence_time_ranges.end()
+		);
+
+		for (auto const& occurrence : source.top_occurrences)
+		{
+			target.top_occurrences.push_back(occurrence);
+		}
+
+		if (target.top_occurrences.size() > top_occurrence_buffer_limit)
+		{
+			target.min_top_occurrence_duration = TrimTopOccurrences(target.top_occurrences, top_count);
+		}
+
+		source.top_occurrences.clear();
+		source.durations.clear();
+		source.occurrence_time_ranges.clear();
+	}
+
 	void EventStatisticParser::RecordEventOccurrence(
-		ThreadCPUEventView event_scope,
+		ThreadID thread_id,
 		ThreadCPUEventView::EventView event_view,
 		DurationSec exclude_time,
 		EventStatistic& statistic,
@@ -418,6 +612,8 @@ namespace UEBabyPram::InsightFilter
 	)
 	{
 		DurationSec duration = event_view.time_range.Size();
+
+		// The statistic is written by the one recording task which owns its shard, so it needs no lock.
 
 		// Accumulate the occurrence into the statistic of its name.
 		++statistic.count;
@@ -447,7 +643,7 @@ namespace UEBabyPram::InsightFilter
 		occurrence.time_range = event_view.time_range;
 		occurrence.depth = event_view.depth;
 		occurrence.exclude_time = exclude_time;
-		occurrence.thread_id = event_scope.thread_id;
+		occurrence.thread_id = thread_id;
 
 		// The listener of the stack tree which the occurrence is in is the source of its context switch time.
 		occurrence.context_switch_listener = context_switch_listener;
@@ -456,11 +652,7 @@ namespace UEBabyPram::InsightFilter
 		// which follow are compared with.
 		if (statistic.top_occurrences.size() > top_occurrence_buffer_limit)
 		{
-			statistic.min_top_occurrence_duration = SortAndTrimTopN(
-				statistic.top_occurrences,
-				top_count,
-				[](TopEventOccurrence const& item) { return item.time_range.Size(); }
-			);
+			statistic.min_top_occurrence_duration = TrimTopOccurrences(statistic.top_occurrences, top_count);
 		}
 	}
 
@@ -468,133 +660,516 @@ namespace UEBabyPram::InsightFilter
 	{
 		Parser::AllAnalyzeDone();
 
+		// The parse thread asks the tasks of the analysis to finish: every one of them drains what it still carries,
+		// marks itself done and stops committing itself, and this thread spins until both of the stages are gone,
+		// because everything which is built below reads the statistics which they fill.
+		stop_async = true;
+		while (!analyze_done || !recorded_done)
+		{
+			std::this_thread::yield();
+		}
+
+		// The task context stops the tasks as well when the trace ends, and a task which the context stopped does not
+		// drain what is left, so whatever the tasks did not consume is analyzed here, before the report is built.
+		FinishPendingAnalysis();
+
+		// Every statistics map was split by the recording tasks while they filled it, and the merge is what the report
+		// reads: the maps carry the same names, so the merge does not combine two statistics.
+		MergeStatisticShards();
+
 		// The whole trace is analyzed, so the block which is still being written by the streamer is completed and
 		// given to the listeners of the occurrences, which makes them carry the last events of the trace as well.
 		context_switch_streamer.Flush();
 
 		// Nothing is merged by name here: every occurrence is accumulated into the statistic of the name of its event
-		// while the stack trees are analyzed, so only the values which are built from the whole count are built now.
-		for (auto& statistics : event_statistics)
+		// while the stack trees are analyzed, so only the values which are built from the whole count are built now,
+		// and the statistics do not share anything, so they are built by several tasks.
+		ArchiveStatistics();
+	}
+
+	void EventStatisticParser::BuildStatistic(EventStatistic& statistic)
+	{
+		// The buffer is only sorted when it is over its limit, so it is cut to top_count here.
+		if (statistic.top_occurrences.size() > top_count)
 		{
-			for (auto& entry : statistics)
+			TrimTopOccurrences(statistic.top_occurrences, top_count);
+		}
+
+		// The durations are sorted first, so the median is the middle one for an odd count and the mean of the two
+		// middle ones for an even count.
+		if (detailed)
+		{
+			std::sort(statistic.durations.begin(), statistic.durations.end());
+
+			std::size_t middle_index = statistic.count / 2;
+			if ((statistic.count % 2) != 0)
 			{
-				EventStatistic& statistic = *entry.second;
+				statistic.median_duration = statistic.durations[middle_index];
+			}
+			else {
+				statistic.median_duration = (statistic.durations[middle_index - 1] + statistic.durations[middle_index]) / 2.0;
+			}
 
-				// The buffer is only sorted when it is over its limit, so it is cut to top_count here.
-				if (statistic.top_occurrences.size() > top_count)
+			// The standard deviation is the square root of the variance, the mean is taken from the total.
+			DurationSec mean_duration = statistic.total_duration / static_cast<double>(statistic.count);
+			double square_distance = 0.0;
+			for (auto const& duration : statistic.durations)
+			{
+				double distance = (duration - mean_duration).count();
+				square_distance += distance * distance;
+			}
+			statistic.duration_standard_deviation = DurationSec{ std::sqrt(square_distance / static_cast<double>(statistic.count)) };
+
+			// The frames are complete now, and the histogram is built from the sorted durations.
+			BuildFrameStatistic(statistic);
+			BuildDurationDistribution(statistic);
+		}
+
+		// The context switch events are complete now, so an occurrence reads the time which its thread spent out of the
+		// CPU from its listener. A range without a collected context switch event is active in the whole range, so its
+		// context switch time stays zero.
+		for (auto& occurrence : statistic.top_occurrences)
+		{
+			auto get_context_switch_statis = [&](Potato::Misc::IndexSpan<DurationSec> time_range)
+			{
+				if (occurrence.context_switch_listener)
 				{
-					SortAndTrimTopN(
-						statistic.top_occurrences,
-						top_count,
-						[](TopEventOccurrence const& item) { return item.time_range.Size(); }
-					);
+					return occurrence.context_switch_listener->GetContextSwitchStatis(time_range);
 				}
 
-				// The durations are sorted first, so the median is the middle one for an odd count and the mean of the
-				// two middle ones for an even count.
-				if (detailed)
-				{
-					std::sort(statistic.durations.begin(), statistic.durations.end());
+				return ContextSwitchStreamer::Listener::Statis{ time_range.Size(), 0 };
+			};
 
-					std::size_t middle_index = statistic.count / 2;
-					if ((statistic.count % 2) != 0)
-					{
-						statistic.median_duration = statistic.durations[middle_index];
-					}
-					else {
-						statistic.median_duration = (statistic.durations[middle_index - 1] + statistic.durations[middle_index]) / 2.0;
-					}
+			auto context_switch_statis = get_context_switch_statis(occurrence.time_range);
+			occurrence.context_switch_time = occurrence.time_range.Size() - context_switch_statis.removed_context_switch_time;
+		}
 
-					// The standard deviation is the square root of the variance, the mean is taken from the total.
-					DurationSec mean_duration = statistic.total_duration / static_cast<double>(statistic.count);
-					double square_distance = 0.0;
-					for (auto const& duration : statistic.durations)
-					{
-						double distance = (duration - mean_duration).count();
-						square_distance += distance * distance;
-					}
-					statistic.duration_standard_deviation = DurationSec{ std::sqrt(square_distance / static_cast<double>(statistic.count)) };
+		// Report the longest occurrence first, and the occurrences of the same duration in the order of their time range.
+		std::sort(statistic.top_occurrences.begin(), statistic.top_occurrences.end(), IsLongerTopOccurrence);
+	}
 
-					// The frames are complete now, and the histogram is built from the sorted durations.
-					BuildFrameStatistic(statistic);
-					BuildDurationDistribution(statistic);
-				}
-
-				// The context switch events are complete now, so an occurrence reads the time which its thread spent
-				// out of the CPU from its listener. A range without a collected context switch event is active in the
-				// whole range, so its context switch time stays zero.
-				for (auto& occurrence : statistic.top_occurrences)
-				{
-					auto get_context_switch_statis = [&](Potato::Misc::IndexSpan<DurationSec> time_range)
-					{
-						if (occurrence.context_switch_listener)
-						{
-							return occurrence.context_switch_listener->GetContextSwitchStatis(time_range);
-						}
-
-						return ContextSwitchStreamer::Listener::Statis{ time_range.Size(), 0 };
-					};
-
-					auto context_switch_statis = get_context_switch_statis(occurrence.time_range);
-					occurrence.context_switch_time = occurrence.time_range.Size() - context_switch_statis.removed_context_switch_time;
-				}
-
-				// Report the longest occurrence first.
-				std::sort(statistic.top_occurrences.begin(), statistic.top_occurrences.end(), [](TopEventOccurrence const& left, TopEventOccurrence const& right) {
-					return left.time_range.Size() > right.time_range.Size();
-					});
+	void EventStatisticParser::ArchiveStatistics()
+	{
+		// The statistics are independent of each other, so they are split into the chunks of the archiving tasks. A
+		// statistic is only read here, and the tasks which build the chunks are not the tasks of the analysis, so the
+		// statistics are complete before the first of them is committed.
+		std::vector<EventStatistic*> statistics;
+		for (auto& query_statistics : event_statistics)
+		{
+			statistics.reserve(statistics.size() + query_statistics.size());
+			for (auto& entry : query_statistics)
+			{
+				statistics.push_back(entry.second.get());
 			}
 		}
+
+		if (statistics.empty())
+		{
+			return;
+		}
+
+		// Without a task context the statistics are built by this thread, which is what the tests which analyze a
+		// trace without a task system do.
+		std::size_t task_count = std::min<std::size_t>(recording_task_count, statistics.size());
+		if (task_context == nullptr)
+		{
+			task_count = 1;
+		}
+
+		running_archive_task_count = task_count;
+		archive_nodes.clear();
+		archive_nodes.reserve(task_count);
+
+		for (std::size_t task_index = 0; task_index < task_count; ++task_index)
+		{
+			std::size_t const begin = statistics.size() * task_index / task_count;
+			std::size_t const end = statistics.size() * (task_index + 1) / task_count;
+
+			auto build_chunk = [this, &statistics, begin, end]()
+			{
+				for (std::size_t index = begin; index < end; ++index)
+				{
+					BuildStatistic(*statistics[index]);
+				}
+
+				running_archive_task_count.fetch_sub(1);
+			};
+
+			if (task_context == nullptr)
+			{
+				build_chunk();
+				continue;
+			}
+
+			auto node = task_context->CreateLambdaNodeWithSelf(
+				[build_chunk](Potato::Task::Context&, Potato::Task::Node::Parameter&, Potato::Task::Node&)
+				{
+					build_chunk();
+				}
+			);
+
+			// A task which the context does not create or does not take is built by this thread instead, so the
+			// analysis never waits for a task which was never scheduled.
+			if (!node || !task_context->Commit(*node))
+			{
+				build_chunk();
+				continue;
+			}
+
+			archive_nodes.push_back(std::move(node));
+		}
+
+		// The report is built from the statistics which are archived, so the thread waits until every chunk is built.
+		while (running_archive_task_count.load() != 0)
+		{
+			std::this_thread::yield();
+		}
+	}
+
+	void EventStatisticParser::RetireMatchingTask()
+	{
+		analyze_done = running_matching_task_count.fetch_sub(1) == 1;
+	}
+
+	void EventStatisticParser::RetireRecordingTask()
+	{
+		recorded_done = running_recording_task_count.fetch_sub(1) == 1;
 	}
 
 	void EventStatisticParser::OnTaskContext(Potato::Task::Context& context)
 	{
-		std::size_t sub_task_count = 1;
-		std::size_t suggest_thread_count = 0;
-		if (Potato::Task::Context::GetSuggestThreadCount() > 2)
+		// The analysis is a pipeline of two stages, and every task of a stage commits itself again after it drained
+		// what it carries, so each of them is committed once here:
+		//
+		// - the matching tasks consume the trees which OnCPUStackTree stored, match them and hand the occurrences to
+		//   the recording tasks;
+		// - the recording tasks consume the occurrences and accumulate them into the statistics, which they share
+		//
+		// Every stage is one primary task and several secondary tasks: the primary task commits itself without a delay
+		// after every call, so the pipeline is drained eagerly, and a secondary task commits itself after a short delay
+		// when it found nothing, so it does not spin.
+		//
+		// The tasks run on the threads of the context: the parser creates them here, and both of the stage counts stay
+		// below the count of the threads minus one, because the parse thread joins them and the stages share the
+		// threads. The parser keeps the nodes, because the task context only queues them, so a node which commits
+		// itself has to outlive the call which created it.
+		task_context = &context;
+
+		std::size_t const suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount();
+		// The parse thread keeps one core, and the tasks share the rest of the machine.
+		std::size_t const thread_count = std::clamp<std::size_t>(
+			suggest_thread_count > 1 ? suggest_thread_count - 1 : 1,
+			3,
+			max_stage_task_count + 2
+		);
+		// Every stage runs on fewer tasks than the threads minus one, so both of the stages fit into the machine at
+		// once, and no stage is left without a task.
+		std::size_t const stage_task_count = std::clamp<std::size_t>(thread_count - 2, 1, max_stage_task_count);
+
+		// The command line creates one thread of the context before this is called, so only the others are created
+		// here, and a context which refuses them keeps the tasks on the threads which it carries.
+		context.CreateThreads(thread_count - 1);
+
+		matching_task_count = stage_task_count;
+		recording_task_count = stage_task_count;
+		ResizeStatisticShards();
+
+		analyze_done = false;
+		recorded_done = false;
+		stop_async = false;
+		running_matching_task_count = matching_task_count;
+		running_recording_task_count = recording_task_count;
+
+		async_nodes.clear();
+		async_nodes.reserve(matching_task_count + recording_task_count);
+
+		for (std::size_t task_index = 0; task_index < matching_task_count; ++task_index)
 		{
-			suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount() - 2;
-			if (suggest_thread_count > 2)
-			{
-				sub_task_count = suggest_thread_count - 1;
-			}
+			bool const is_primary = task_index == 0;
+			async_nodes.push_back(context.CreateLambdaNodeWithSelf(
+				[this, is_primary, walk_context = QueryMatchingContext{}](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable
+				{
+					AsyncQueryMatchingFunction(walk_context, is_primary, context, param, node);
+				}
+			));
 		}
 
-		if (suggest_thread_count != 0)
+		for (std::size_t task_index = 0; task_index < recording_task_count; ++task_index)
 		{
-			context.CreateThreads(suggest_thread_count);
+			bool const is_primary = task_index == 0;
+			async_nodes.push_back(context.CreateLambdaNodeWithSelf(
+				[this, is_primary, task_index](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable
+				{
+					AsyncOrrcuenceFunction(task_index, is_primary, context, param, node);
+				}
+			));
 		}
-		
-		auto node2 = context.CreateLambdaNodeWithSelf([this](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable {
-			AsyncOrrcuenceFunction(context, param, node);
-			});
 
-		for (std::size_t i = 0; i < sub_task_count; ++i)
+		// A task which the context refuses to take never runs, so it is retired at once, otherwise the end of the
+		// analysis would wait for a task which was never scheduled.
+		for (std::size_t task_index = 0; task_index < async_nodes.size(); ++task_index)
 		{
-			auto node1 = context.CreateLambdaNodeWithSelf([this, walk_context = QueryMatchingContext{}](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& node) mutable {
-				AsyncQueryMatchingFunction(walk_context, context, param, node);
-				});
-
-			Potato::Task::Node::Parameter parameter;
-
-			if (i != 0)
+			if (!context.Commit(*async_nodes[task_index]))
 			{
-				parameter.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{1};
+				if (task_index < matching_task_count)
+				{
+					RetireMatchingTask();
+				}
+				else {
+					RetireRecordingTask();
+				}
 			}
-
-			context.Commit(*node1, parameter);
-			context.Commit(*node2, parameter);
 		}
 	}
 
-	void EventStatisticParser::AsyncOrrcuenceFunction(Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	void EventStatisticParser::AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
 	{
+		// The trees which the parse thread stored are matched here, one at a time, until the queue is empty: the task
+		// only returns to the task system when there is nothing left to match, so a burst of trees is drained by the
+		// call which found it, and the tasks share the queue one tree at a time.
+		bool has_consumed = false;
+		for (;;)
+		{
+			ThreadCPUEventStorage event_storage;
+			{
+				std::lock_guard lock(event_view_mutex);
+				if (pending_event_storage.empty())
+				{
+					break;
+				}
 
+				event_storage = std::move(pending_event_storage.front());
+				pending_event_storage.pop_front();
+			}
+
+			// One storage per recording task is filled with the occurrences which that task records, and the storages
+			// which the tasks released are filled again instead of being created again.
+			std::array<OccurrenceStorage, max_stage_task_count> shard_storages;
+			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+			{
+				std::lock_guard lock(occurrence_mutexes[shard_index]);
+				auto& reused = reused_occurrence_storage[shard_index];
+				if (!reused.empty())
+				{
+					shard_storages[shard_index] = std::move(reused.back());
+					reused.pop_back();
+				}
+			}
+
+			// The occurrences are only queued when the tree carries a match, so the trees which the quick test let
+			// through but which no event of them matches cost nothing more than the walk.
+			bool const has_occurrence = MatchEventStorage(
+				event_storage,
+				walk_context,
+				std::span<OccurrenceStorage>{ shard_storages.data(), recording_task_count }
+			);
+
+			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+			{
+				std::lock_guard lock(occurrence_mutexes[shard_index]);
+				if (has_occurrence && !shard_storages[shard_index].occurrences.empty())
+				{
+					pending_occurrence_storage[shard_index].push_back(std::move(shard_storages[shard_index]));
+				}
+				else {
+					reused_occurrence_storage[shard_index].push_back(std::move(shard_storages[shard_index]));
+				}
+			}
+
+			// The storage is empty again, so the parse thread fills it instead of allocating a new one for the tree.
+			{
+				std::lock_guard lock(reused_mutex);
+				reused_event_storage.push_back(std::move(event_storage));
+			}
+
+			has_consumed = true;
+		}
+
+		// The analysis is done: what was left is consumed, and the task stops without committing itself again.
+		if (stop_async)
+		{
+			RetireMatchingTask();
+			return;
+		}
+
+		// The primary task keeps the pipeline drained: a call which consumed trees is re-triggered without a delay, so
+		// the next batch is taken at once, while a call which found nothing waits a millisecond before it looks again.
+		// A secondary task always waits, so it does not take the core which the parse thread needs. A commit which the
+		// task context refuses means that the task will never be called again.
+		if (is_primary && has_consumed)
+		{
+			param.trigger_time.reset();
+		}
+		else {
+			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{ 1 };
+		}
+
+		if (!context.Commit(self, param))
+		{
+			RetireMatchingTask();
+		}
 	}
 
-	void EventStatisticParser::AsyncQueryMatchingFunction(QueryMatchingContext& walk_context, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	void EventStatisticParser::AsyncOrrcuenceFunction(std::size_t shard_index, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
 	{
+		// The occurrences which the matching tasks produced for the shard of this task are accumulated into its
+		// statistics here, one tree at a time, until the queue is empty. The queue of the shard and the statistics of
+		// it are only touched by this task, so the records need no lock.
+		bool has_recorded = false;
+		for (;;)
+		{
+			OccurrenceStorage occurrence_storage;
+			{
+				std::lock_guard lock(occurrence_mutexes[shard_index]);
+				if (pending_occurrence_storage[shard_index].empty())
+				{
+					break;
+				}
 
+				occurrence_storage = std::move(pending_occurrence_storage[shard_index].front());
+				pending_occurrence_storage[shard_index].pop_front();
+			}
+
+			RecordOccurrences(occurrence_storage, shard_index);
+
+			std::lock_guard lock(occurrence_mutexes[shard_index]);
+			reused_occurrence_storage[shard_index].push_back(std::move(occurrence_storage));
+
+			has_recorded = true;
+		}
+
+		// The analysis is done and the matching stage is done as well, so nothing can be queued any more: the queue
+		// was drained above, which are the last of its occurrences, and the task stops.
+		if (stop_async && analyze_done)
+		{
+			RetireRecordingTask();
+			return;
+		}
+
+		// The primary task records a backlog without waiting, and a call which found nothing waits a millisecond
+		// before it looks again, so the task which finds nothing does not spin.
+		if (is_primary && has_recorded)
+		{
+			param.trigger_time.reset();
+		}
+		else {
+			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{ 1 };
+		}
+
+		if (!context.Commit(self, param))
+		{
+			RetireRecordingTask();
+		}
+	}
+
+	void EventStatisticParser::ResizeStatisticShards()
+	{
+		// The queries are read by the tasks, but nothing runs yet when this is called, so no lock is taken.
+		for (auto& query_statistics : sharded_event_statistics)
+		{
+			query_statistics.resize(recording_task_count);
+		}
+	}
+
+	void EventStatisticParser::MergeStatisticShards()
+	{
+		// The names of the events are resolved here, when the whole trace is analyzed and the table of the names is
+		// complete, so the result does not depend on the order in which the names are discovered and the trees are
+		// analyzed. The statistics of the ids are merged into the map of the names which the report reads: the same
+		// name may be carried by several ids, so the statistics of the ids which share a name are combined.
+		for (std::size_t query_index = 0; query_index < event_statistics.size(); ++query_index)
+		{
+			auto& merged_statistics = event_statistics[query_index];
+
+			// A merged element keys its single name, so every id of the query lands in the same statistic.
+			bool const is_merged = IsMergedKind(query_mapping.GetQueries()[query_index].node.kind);
+
+			for (auto& shard_statistics : sharded_event_statistics[query_index])
+			{
+				for (auto& entry : shard_statistics)
+				{
+					std::u8string_view event_name;
+					if (is_merged)
+					{
+						event_name = merged_event_names[query_index];
+					}
+					else {
+						// An event whose spec is not discovered carries no name, so it is not counted.
+						auto const name = event_names.find(entry.first);
+						if (name == event_names.end() || name->second.empty())
+						{
+							continue;
+						}
+
+						event_name = name->second;
+					}
+
+					auto found = merged_statistics.find(event_name);
+					if (found == merged_statistics.end())
+					{
+						merged_statistics.emplace(event_name, std::move(entry.second));
+					}
+					else {
+						MergeEventStatistic(*found->second, *entry.second);
+					}
+				}
+
+				shard_statistics.clear();
+			}
+		}
+	}
+
+	void EventStatisticParser::FinishPendingAnalysis()
+	{
+		// The task context stops the tasks at the end of the trace as well, and a task which it stopped does not drain
+		// the queue behind it any more, so the trees which are still stored are matched and recorded here, and the
+		// occurrences which are still queued are recorded as well. Every task is gone at this point, so everything
+		// below runs on this thread with the buffers of the parser.
+		//
+		// The occurrences are recorded before the trees are matched, because an occurrence of a queue was produced
+		// before the trees which are still stored: the recording keeps the order of the parse loop, so the top N of an
+		// event does not depend on how much of the queue the tasks left behind.
+		for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+		{
+			std::deque<OccurrenceStorage> occurrence_storages;
+			{
+				std::lock_guard lock(occurrence_mutexes[shard_index]);
+				occurrence_storages.swap(pending_occurrence_storage[shard_index]);
+			}
+
+			for (auto& occurrence_storage : occurrence_storages)
+			{
+				RecordOccurrences(occurrence_storage, shard_index);
+			}
+		}
+
+		// The analysis is over, so every tree which is still queued is analyzed here, in the order of the parse loop.
+		std::deque<ThreadCPUEventStorage> event_storages;
+		{
+			std::lock_guard lock(event_view_mutex);
+			event_storages.swap(pending_event_storage);
+		}
+
+		for (auto& event_storage : event_storages)
+		{
+			std::array<OccurrenceStorage, max_stage_task_count> shard_storages;
+			if (!MatchEventStorage(
+				event_storage,
+				query_matching_context,
+				std::span<OccurrenceStorage>{ shard_storages.data(), recording_task_count }
+			))
+			{
+				continue;
+			}
+
+			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+			{
+				if (!shard_storages[shard_index].occurrences.empty())
+				{
+					RecordOccurrences(shard_storages[shard_index], shard_index);
+				}
+			}
+		}
 	}
 
 	void EventStatisticParser::BuildFrameStatistic(EventStatistic& statistic)
@@ -612,7 +1187,8 @@ namespace UEBabyPram::InsightFilter
 			DurationSec total_duration = DurationSec::zero();
 		};
 
-		std::pmr::vector<FrameRecord> frame_records(&resource);
+		// The records are built by several archiving tasks at once, so their storage is taken from the shared pool.
+		std::pmr::vector<FrameRecord> frame_records(&shared_resource);
 		frame_records.resize(frame_count);
 
 		for (auto& occurrence_time_range : statistic.occurrence_time_ranges)

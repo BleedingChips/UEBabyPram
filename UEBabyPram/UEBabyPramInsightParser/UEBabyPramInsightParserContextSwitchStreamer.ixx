@@ -102,7 +102,7 @@ export namespace UEBabyPram::InsightParser
 		struct Listener
 		{
 			Listener(Potato::Misc::IndexSpan<DurationSec> time_range, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: time_range(time_range), blocks(resource) {}
+				: time_range(time_range), blocks(resource), prefix_entries(resource) {}
 
 			struct Statis
 			{
@@ -128,7 +128,23 @@ export namespace UEBabyPram::InsightParser
 
 			friend struct ContextSwitchStreamer;
 
+			// One event of the collected blocks, with the time which the events before it cover, so the time of a
+			// range is summed by a binary search instead of walking the events of the range.
+			struct PrefixEntry
+			{
+				Potato::Misc::IndexSpan<DurationSec> event_time_range;
+				DurationSec covered_time = DurationSec::zero();
+			};
+
+			// The events of the collected blocks are only flattened once, when the first range is asked, so a
+			// listener which carries many events answers the ranges of every event of a stack tree in a logarithmic
+			// time instead of a linear one.
+			void BuildPrefixEntries() const;
+
 			std::pmr::vector<std::shared_ptr<EventBlock const>> blocks;
+			// The events of the blocks with the time which the events before them cover, built by the first query.
+			mutable std::once_flag prefix_once;
+			mutable std::pmr::vector<PrefixEntry> prefix_entries;
 		};
 
 		ContextSwitchStreamer(Config config = {});
@@ -156,6 +172,9 @@ export namespace UEBabyPram::InsightParser
 		// end of the completed block passes the end of the span. The listener is only held weakly by the thread, so it
 		// collects the blocks while the requester holds it, and a listener which the requester drops is removed the
 		// next time the listeners of the thread are pruned.
+		//
+		// The methods of the streamer guard the streams with one lock, because the events are added by the thread
+		// which parses the trace while the listeners are created by an analysis task which runs beside it.
 		std::shared_ptr<Listener> AddListener(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range);
 
 		// Give the block which is being written of every thread to the listeners of the thread as a completed block,
@@ -212,7 +231,11 @@ export namespace UEBabyPram::InsightParser
 		std::pmr::memory_resource* resource;
 		std::size_t max_block_count = 3;
 		DurationSec min_time_span = DurationSec{ 1 };
-		// How many context switch events are stored, it is what HasContextSwitchEvent() is answered from.
-		std::size_t context_switch_event_count = 0;
+		// The streams are guarded by one lock, because the events are added by the thread which parses the trace while
+		// the listeners are created by an analysis task which runs beside it.
+		std::mutex stream_mutex;
+		// How many context switch events are stored, it is what HasContextSwitchEvent() is answered from. It is atomic,
+		// so it is read without the lock.
+		std::atomic<std::size_t> context_switch_event_count = 0;
 	};
 }

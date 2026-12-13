@@ -55,32 +55,40 @@ namespace UEBabyPram::InsightFilter
 
 	ExcludeStatisticParser::ExcludeStatisticParser(Config in_config)
 		: resource(in_config.resource)
+		, shared_resource(in_config.resource)
 		, query_mapping(EventQueryMapping::Config{
 			std::vector<EventQuery>{ std::move(in_config.query) },
 			&resource
 		})
 		, events_manager(EventSpecManager::Config{ false, &resource })
+		, tree_queue(&shared_resource)
 		, event_statistics(&resource)
 		, report_order(&resource)
-		, candidate_occurrences(&resource)
-		, matched_occurrences(&resource)
-		, find_stack(&resource)
 		, top_count(in_config.top_count)
 	{
+		// The statistics of a shard are allocated from the shared pool, because the task which records them runs
+		// beside the parse thread.
+		for (auto& statistics : shard_statistics)
+		{
+			statistics = std::pmr::vector<EventStatistic>(&shared_resource);
+		}
 	}
 
 	void ExcludeStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		std::unique_lock lock(query_mutex);
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
 	}
 
 	void ExcludeStatisticParser::RecordEventName(EventID id, std::u8string_view event_name)
 	{
+		std::unique_lock lock(event_name_mutex);
 		event_names.try_emplace(id.id, std::u8string{ event_name });
 	}
 
 	void ExcludeStatisticParser::RecordEventName(EventID id, std::wstring_view event_name)
 	{
+		std::unique_lock lock(event_name_mutex);
 		event_names.try_emplace(id.id, ToUtf8(event_name));
 	}
 
@@ -93,7 +101,12 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		auto result = query_mapping.AddEvent(id, event_name, {}, true);
+		EventQueryMapping::AddEventResult result;
+		{
+			std::unique_lock lock(query_mutex);
+			result = query_mapping.AddEvent(id, event_name, {}, true);
+		}
+
 		if (result.is_matched)
 		{
 			RecordEventName(id, event_name);
@@ -109,28 +122,39 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		auto result = query_mapping.AddEvent(id, event_name, {}, true);
+		EventQueryMapping::AddEventResult result;
+		{
+			std::unique_lock lock(query_mutex);
+			result = query_mapping.AddEvent(id, event_name, {}, true);
+		}
+
 		if (result.is_matched)
 		{
 			RecordEventName(id, event_name);
 		}
 	}
 
-	void ExcludeStatisticParser::RecordOccurrence(std::u8string_view event_name, Potato::Misc::IndexSpan<DurationSec> time_range, DurationSec exclude_time)
+	void ExcludeStatisticParser::RecordOccurrence(std::size_t slot, std::size_t event_id, Potato::Misc::IndexSpan<DurationSec> time_range, DurationSec exclude_time)
 	{
-		auto found = statistic_indices.find(event_name);
-		if (found == statistic_indices.end())
-		{
-			EventStatistic statistic{ &resource };
-			statistic.name.assign(event_name.begin(), event_name.end());
+		// The tree is analyzed by one task, and the statistics of the slot of that task are only written by it, so
+		// neither the statistics nor the index of their ids needs a lock. The statistic is keyed by the id of the
+		// event, and the name of the id is resolved when the analysis is done, so the result does not depend on the
+		// order in which the names are discovered and the trees are analyzed.
+		auto& statistics = shard_statistics[slot];
+		auto& indices = shard_indices[slot];
 
-			std::size_t index = event_statistics.size();
-			statistic_indices.emplace(statistic.name, index);
-			event_statistics.push_back(std::move(statistic));
-			found = statistic_indices.find(event_name);
+		auto found = indices.find(event_id);
+		if (found == indices.end())
+		{
+			EventStatistic statistic{ &shared_resource };
+
+			std::size_t index = statistics.size();
+			indices.emplace(event_id, index);
+			statistics.push_back(std::move(statistic));
+			found = indices.find(event_id);
 		}
 
-		EventStatistic& statistic = event_statistics[found->second];
+		EventStatistic& statistic = statistics[found->second];
 		++statistic.count;
 		statistic.total_exclude_time += exclude_time;
 		statistic.exclude_times.push_back(exclude_time);
@@ -143,8 +167,25 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void ExcludeStatisticParser::OnTaskContext(Potato::Task::Context& context)
 	{
+		task_context = &context;
+
+		// The analysis of every tree runs on the tasks of the queue, which are the shards of the statistics.
+		tree_queue.Start(context, [this](ThreadCPUEventView stored_scope, std::size_t slot)
+		{
+			AnalyzeStoredTree(stored_scope, slot);
+		});
+
+		analysis_task_count = tree_queue.GetTaskCount();
+	}
+
+	void ExcludeStatisticParser::AnalyzeStoredTree(ThreadCPUEventView event_scope, std::size_t slot)
+	{
+		auto& scratch = analysis_scratches[slot];
+		auto& candidate_occurrences = scratch.candidate_occurrences;
+		auto& matched_occurrences = scratch.matched_occurrences;
+
 		// The query system has already filtered the chain element, the time and the thread, so every match is an
 		// occurrence which the query counts. The walk visits the events of a stack tree in postorder, so the matches
 		// of a subtree are the tail of the candidate buffer when the event which contains them is reported:
@@ -157,7 +198,7 @@ namespace UEBabyPram::InsightFilter
 		candidate_occurrences.clear();
 		matched_occurrences.clear();
 
-		auto append_candidates = [this]()
+		auto append_candidates = [&]()
 		{
 			matched_occurrences.insert(
 				matched_occurrences.end(),
@@ -168,9 +209,13 @@ namespace UEBabyPram::InsightFilter
 		};
 
 		// The stack of the query walk is sized for this tree and reused for the next one.
-		find_stack.resize(event_scope.max_depth + 1);
+		scratch.find_stack.resize(event_scope.max_depth + 1);
 
-		query_mapping.ForEachMatchedEvent(event_scope, find_stack, [&](EventQueryMapping::EventMatch const& match) {
+		{
+			// The walk only reads the query system, so it holds the shared lock of the queries, which the parse thread
+			// takes while it resolves a discovered event.
+			std::shared_lock query_lock(query_mutex);
+			query_mapping.ForEachMatchedEvent(event_scope, scratch.find_stack, [&](EventQueryMapping::EventMatch const& match) {
 			if (match.is_merged)
 			{
 				while (
@@ -220,26 +265,44 @@ namespace UEBabyPram::InsightFilter
 			else {
 				matched_occurrences.push_back(match.event_view);
 			}
-		});
+			});
+		}
 
 		append_candidates();
 
+		// Every occurrence is recorded by the id of its event: the name of the id is resolved when the analysis is
+		// done, so the result does not depend on the order in which the names are discovered.
 		for (auto const& occurrence : matched_occurrences)
 		{
-			auto const name = event_names.find(occurrence.event_id.id);
-			if (name == event_names.end())
-			{
-				continue;
-			}
-
 			DurationSec exclude_time = DurationSec::zero();
 			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence); exclude_statistic)
 			{
 				exclude_time = exclude_statistic->active_time;
 			}
 
-			RecordOccurrence(name->second, occurrence.time_range, exclude_time);
+			RecordOccurrence(slot, occurrence.event_id.id, occurrence.time_range, exclude_time);
 		}
+	}
+
+	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	{
+		// The parse thread only tests the thread and the time of the query, and copies the tree into the queue, so a
+		// tree which no query can count costs nothing more than the test.
+		auto time_range = event_scope.GetTimeRange();
+		if (!time_range)
+		{
+			return;
+		}
+
+		{
+			std::shared_lock lock(query_mutex);
+			if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
+			{
+				return;
+			}
+		}
+
+		tree_queue.Push(event_scope);
 	}
 
 	bool ExcludeStatisticParser::IsParserRequired(ParserRequireFlag flag) const
@@ -253,6 +316,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool ExcludeStatisticParser::IsThreadRequired(ThreadID thread_id) const
 	{
+		std::shared_lock lock(query_mutex);
 		return query_mapping.IsThreadMatched(thread_id);
 	}
 
@@ -264,41 +328,110 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		return query_mapping.IsThreadMatched(thread_info->thread_id);
+		return IsThreadRequired(thread_info->thread_id);
+	}
+
+	void ExcludeStatisticParser::BuildStatistic(EventStatistic& statistic)
+	{
+		if (statistic.count == 0)
+		{
+			return;
+		}
+
+		statistic.mean_exclude_time = DurationSec{
+			statistic.total_exclude_time.count() / static_cast<double>(statistic.count)
+		};
+
+		std::sort(statistic.exclude_times.begin(), statistic.exclude_times.end());
+		std::size_t middle = statistic.exclude_times.size() / 2;
+		statistic.median_exclude_time = statistic.exclude_times.size() % 2 == 0
+			? DurationSec{
+				(statistic.exclude_times[middle - 1].count() + statistic.exclude_times[middle].count()) / 2.0
+			}
+			: statistic.exclude_times[middle];
+
+		long double squared_deviation = 0.0L;
+		for (DurationSec exclude_time : statistic.exclude_times)
+		{
+			long double difference = static_cast<long double>(exclude_time.count() - statistic.mean_exclude_time.count());
+			squared_deviation += difference * difference;
+		}
+
+		statistic.standard_deviation = DurationSec{
+			std::sqrt(static_cast<double>(squared_deviation / static_cast<long double>(statistic.count)))
+		};
 	}
 
 	void ExcludeStatisticParser::AllAnalyzeDone()
 	{
-		for (auto& statistic : event_statistics)
+		// The tasks of the analysis drain the trees which are still queued and stop, and this thread waits for them.
+		tree_queue.StopAndWait();
+
+		// The names of the events are resolved here, when the whole trace is analyzed and the table of the names is
+		// complete, so the result does not depend on the order in which the names were discovered. The statistics of
+		// the ids are merged by name: the same name may be carried by several ids, and the trees of a name may be
+		// analyzed by several tasks, so the counts and the samples of the name are combined here. The report is ordered
+		// by the highest Exclude Time and by the name, so its order does not depend on the task which recorded it.
+		std::map<std::u8string, std::size_t> merged_indices;
+		for (std::size_t slot = 0; slot < analysis_task_count; ++slot)
 		{
-			if (statistic.count == 0)
+			for (auto const& [event_id, statistic_index] : shard_indices[slot])
 			{
-				continue;
-			}
-
-			statistic.mean_exclude_time = DurationSec{
-				statistic.total_exclude_time.count() / static_cast<double>(statistic.count)
-			};
-
-			std::sort(statistic.exclude_times.begin(), statistic.exclude_times.end());
-			std::size_t middle = statistic.exclude_times.size() / 2;
-			statistic.median_exclude_time = statistic.exclude_times.size() % 2 == 0
-				? DurationSec{
-					(statistic.exclude_times[middle - 1].count() + statistic.exclude_times[middle].count()) / 2.0
+				// An event whose spec is not discovered carries no name, so it is not counted.
+				auto const name = event_names.find(event_id);
+				if (name == event_names.end())
+				{
+					continue;
 				}
-				: statistic.exclude_times[middle];
 
-			long double squared_deviation = 0.0L;
-			for (DurationSec exclude_time : statistic.exclude_times)
-			{
-				long double difference = static_cast<long double>(exclude_time.count() - statistic.mean_exclude_time.count());
-				squared_deviation += difference * difference;
+				EventStatistic& statistic = shard_statistics[slot][statistic_index];
+				statistic.name.assign(name->second.begin(), name->second.end());
+
+				std::u8string name_copy{ statistic.name };
+				auto found = merged_indices.find(name_copy);
+				if (found == merged_indices.end())
+				{
+					merged_indices.emplace(std::move(name_copy), event_statistics.size());
+					event_statistics.push_back(std::move(statistic));
+					continue;
+				}
+
+				EventStatistic& merged = event_statistics[found->second];
+				merged.count += statistic.count;
+				merged.total_exclude_time += statistic.total_exclude_time;
+				merged.exclude_times.insert(
+					merged.exclude_times.end(),
+					statistic.exclude_times.begin(),
+					statistic.exclude_times.end()
+				);
+
+				// The occurrence which is reported is the first one which carries the highest Exclude Time, so the
+				// merged statistic only takes the occurrence of the slot when it is strictly higher.
+				if (statistic.max_exclude_time > merged.max_exclude_time)
+				{
+					merged.max_exclude_time = statistic.max_exclude_time;
+					merged.max_time_range = statistic.max_time_range;
+					merged.max_duration = statistic.max_duration;
+				}
 			}
 
-			statistic.standard_deviation = DurationSec{
-				std::sqrt(static_cast<double>(squared_deviation / static_cast<long double>(statistic.count)))
-			};
+			shard_statistics[slot].clear();
+			shard_indices[slot].clear();
 		}
+
+		// The statistics are independent of each other, so they are built by the tasks of the context.
+		RunParallelChunks(
+			task_context,
+			analysis_task_count,
+			event_statistics.size(),
+			[this](std::size_t begin, std::size_t end)
+			{
+				for (std::size_t index = begin; index < end; ++index)
+				{
+					BuildStatistic(event_statistics[index]);
+				}
+			}
+		);
 
 		report_order.resize(event_statistics.size());
 		for (std::size_t index = 0; index < event_statistics.size(); ++index)
