@@ -50,9 +50,10 @@ export namespace UEBabyPram::InsightFilter
 	// The tasks which analyze the stack trees beside the thread which parses the trace.
 	//
 	// A parser which walks every stack tree costs the parse thread one walk per tree. This queue moves that walk to
-	// the tasks: the parse thread only copies the tree into a ThreadCPUEventStorage and queues it, and a task analyzes
-	// the copy with the analyzer of the queue. A tree is copied only when the parser asked for it (see Push), so the
-	// quick tests of the parser are what keeps the copy from being paid for every tree.
+	// the tasks: the parse thread moves the ThreadCPUEvent into the queue and replaces it with a recycled empty tree
+	// for the ParserThreadTimeLine, and a task analyzes the tree with the analyzer of the queue. A tree is moved only
+	// when the parser asked for it (see Push), so the quick tests of the parser are what keeps the copy from being
+	// paid for every tree.
 	//
 	// The queue runs one primary task and several secondary tasks: the primary commits itself again without a delay
 	// after it consumed trees, so the pipeline is drained eagerly, and a secondary task waits a millisecond, so the
@@ -65,15 +66,16 @@ export namespace UEBabyPram::InsightFilter
 		// drained at its end). The slot is the index of the task between 0 and the count of the tasks minus one.
 		using Analyzer = std::function<void(ThreadCPUEventView, std::size_t)>;
 
-		AsyncTreeQueue(std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+		AsyncTreeQueue() = default;
 		AsyncTreeQueue(AsyncTreeQueue const&) = delete;
 		AsyncTreeQueue& operator=(AsyncTreeQueue const&) = delete;
 
 		// How many tasks the queue runs, which is also the count of the shards of the analyzer.
 		std::size_t GetTaskCount() const { return task_count; }
 
-		// The parse thread stores one tree; the storage of the tree is filled again instead of being created again.
-		void Push(ThreadCPUEventView event_scope);
+		// The parse thread moves one tree into the queue and gets a recycled empty tree in the reference, so the
+		// ParserThreadTimeLine can fill it again for the next tree.
+		void Push(ThreadCPUEvent& event);
 
 		// Create the threads and the tasks of the task context and start the analysis, and analyze the trees which are
 		// stored with the analyzer. The threads are created up to the count which the machine suggests, and the count
@@ -88,16 +90,15 @@ export namespace UEBabyPram::InsightFilter
 
 		void Run(std::size_t slot, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
 		// Take one stored tree, false when the queue is empty.
-		bool Take(ThreadCPUEventStorage& storage);
-		void Recycle(ThreadCPUEventStorage& storage);
+		bool Take(ThreadCPUEvent& storage);
+		void Recycle(ThreadCPUEvent& storage);
 
-		std::pmr::memory_resource* resource;
 		std::size_t task_count = 1;
 		Analyzer analyzer;
 
 		std::mutex queue_mutex;
-		std::deque<ThreadCPUEventStorage> pending;
-		std::deque<ThreadCPUEventStorage> reused;
+		std::deque<ThreadCPUEvent> pending;
+		std::deque<ThreadCPUEvent> reused;
 
 		std::atomic_bool stop{ true };
 		std::atomic<std::size_t> running_task_count{ 0 };
@@ -376,12 +377,7 @@ export namespace UEBabyPram::InsightFilter
 		return re2::RE2::FullMatch(name_view, matcher);
 	}
 
-	inline AsyncTreeQueue::AsyncTreeQueue(std::pmr::memory_resource* in_resource)
-		: resource(in_resource)
-	{
-	}
-
-	inline bool AsyncTreeQueue::Take(ThreadCPUEventStorage& storage)
+	inline bool AsyncTreeQueue::Take(ThreadCPUEvent& storage)
 	{
 		std::lock_guard lock(queue_mutex);
 		if (pending.empty())
@@ -394,30 +390,29 @@ export namespace UEBabyPram::InsightFilter
 		return true;
 	}
 
-	inline void AsyncTreeQueue::Recycle(ThreadCPUEventStorage& storage)
+	inline void AsyncTreeQueue::Recycle(ThreadCPUEvent& storage)
 	{
 		std::lock_guard lock(queue_mutex);
 		reused.push_back(std::move(storage));
 	}
 
-	inline void AsyncTreeQueue::Push(ThreadCPUEventView event_scope)
+	inline void AsyncTreeQueue::Push(ThreadCPUEvent& event)
 	{
-		ThreadCPUEventStorage storage{ resource };
+		// The tree is moved into the queue, and the reference which the ParserThreadTimeLine keeps is given a recycled
+		// empty tree, so the timeline still has a storage to fill for the next tree without copying the events.
+		ThreadCPUEvent replacement;
 		{
 			std::lock_guard lock(queue_mutex);
 			if (!reused.empty())
 			{
-				storage = std::move(reused.back());
+				replacement = std::move(reused.back());
 				reused.pop_back();
 			}
+
+			pending.push_back(std::move(event));
 		}
 
-		// The view of the tree only points into the storage of the analysis, which is reused as soon as the tree is
-		// analyzed, so the tree is copied before it is queued.
-		storage.Assign(event_scope);
-
-		std::lock_guard lock(queue_mutex);
-		pending.push_back(std::move(storage));
+		event = std::move(replacement);
 	}
 
 	inline void AsyncTreeQueue::Run(std::size_t slot, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
@@ -427,7 +422,7 @@ export namespace UEBabyPram::InsightFilter
 		bool has_consumed = false;
 		for (;;)
 		{
-			ThreadCPUEventStorage storage{ resource };
+			ThreadCPUEvent storage;
 			if (!Take(storage))
 			{
 				break;
@@ -510,7 +505,7 @@ export namespace UEBabyPram::InsightFilter
 		// the queue, so what is left is analyzed here, on this thread, with the scratch of the first slot.
 		for (;;)
 		{
-			ThreadCPUEventStorage storage{ resource };
+			ThreadCPUEvent storage;
 			if (!Take(storage))
 			{
 				break;

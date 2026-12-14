@@ -68,7 +68,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		// Only the threads which the query counts are analyzed, a query which carries a thread
 		// condition only counts the threads which its matcher matched. The thread is known by its
@@ -107,7 +107,7 @@ export namespace UEBabyPram::InsightFilter
 		// One kept stack tree: the duration which picks the longest ones and the storage of the events, which are the
 		// source of the aggregation. The events of the view which the parser receives only point into the storage of
 		// the analysis, which is reused after the stack tree is analyzed, so they are copied into the storage of the
-		// kept tree (see ThreadCPUEventStorage).
+		// kept tree (see ThreadCPUEvent).
 		struct StoredView
 		{
 			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
@@ -116,7 +116,7 @@ export namespace UEBabyPram::InsightFilter
 			DurationSec duration = DurationSec::zero();
 			// The events of the kept stack tree and the identity of its thread, the aggregation converts it back into
 			// a view of the whole tree.
-			ThreadCPUEventStorage storage;
+			ThreadCPUEvent storage;
 		};
 
 		// Aggregate one kept stack tree into the flame graph.

@@ -110,8 +110,9 @@ namespace UEBabyPram::InsightFilter
 		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
 	}
 
-	void EventDetailParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void EventDetailParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
+		ThreadCPUEventView event_scope = event;
 		if (max_view_count == 0)
 		{
 			return;

@@ -38,7 +38,7 @@ export namespace UEBabyPram::InsightFilter
 		void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		
 		void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
@@ -78,8 +78,8 @@ export namespace UEBabyPram::InsightFilter
 			// frame, so the frame reads the time which the game thread spent out of the CPU inside the frame.
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
 			// The events of the copied stack tree and the identity of its thread, the analysis of the frame converts it
-			// back into a view of the whole tree (see ThreadCPUEventStorage).
-			ThreadCPUEventStorage storage;
+			// back into a view of the whole tree (see ThreadCPUEvent).
+			ThreadCPUEvent storage;
 		};
 
 		// One analyzed frame of the default mode, it is what the CSV report of the frames is written from: the summary

@@ -64,7 +64,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;

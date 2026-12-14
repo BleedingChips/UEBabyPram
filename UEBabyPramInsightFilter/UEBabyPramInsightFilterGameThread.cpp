@@ -81,8 +81,9 @@ namespace UEBabyPram::InsightFilter
 		return game_thread_system_id && game_thread_system_id == thread_system_id;
 	}
 
-	void GameThreadParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void GameThreadParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
+		ThreadCPUEventView event_scope = event;
 		if (event_scope.thread_id == game_thread_id)
 		{
 			auto result = event_scope.FindNextEvent({ tick_event_id.data(), tick_event_id.size() });

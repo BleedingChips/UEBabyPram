@@ -61,7 +61,6 @@ namespace UEBabyPram::InsightFilter
 			&resource
 		})
 		, events_manager(EventSpecManager::Config{ false, &resource })
-		, tree_queue(&shared_resource)
 		, event_statistics(&resource)
 		, report_order(&resource)
 		, top_count(in_config.top_count)
@@ -273,10 +272,11 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
-		// The parse thread only tests the thread and the time of the query, and copies the tree into the queue, so a
+		// The parse thread only tests the thread and the time of the query, then moves the tree into the queue, so a
 		// tree which no query can count costs nothing more than the test.
+		ThreadCPUEventView event_scope = event;
 		auto time_range = event_scope.GetTimeRange();
 		if (!time_range)
 		{
@@ -288,7 +288,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		tree_queue.Push(event_scope);
+		tree_queue.Push(event);
 	}
 
 	bool ExcludeStatisticParser::IsParserRequired(ParserRequireFlag flag) const

@@ -80,7 +80,7 @@ int main()
 	//       A        the same id as its parent, so it is not counted, but its subtree is searched
 	//         X
 	//     B
-	ThreadCPUEvent events[] = {
+	ThreadCPUEventEntry events[] = {
 		{ EventID{ 1 }, DurationSec{ 0.0 }, 0 },
 		{ EventID{ 2 }, DurationSec{ 1.0 }, 1 },
 		{ EventID{ 2 }, DurationSec{ 2.0 }, 2 },
@@ -96,7 +96,7 @@ int main()
 	ThreadCPUEventView scope{
 		ThreadID{ 1 },
 		ThreadSystemID{ 1 },
-		std::span<ThreadCPUEvent const>{ events },
+		std::span<ThreadCPUEventEntry const>{ events },
 		3
 	};
 
@@ -214,7 +214,7 @@ int main()
 
 	// The storage is the persistent version of the view: it copies the events of the tree, and it is converted back
 	// into a view over the copies, so the view stays valid after the storage of the analysis is reused.
-	ThreadCPUEventStorage storage{ scope };
+	ThreadCPUEvent storage{ scope };
 	ThreadCPUEventView stored_scope = storage;
 	Check(stored_scope.thread_id == scope.thread_id, "the storage keeps the thread id of the tree");
 	Check(stored_scope.system_thread_id == scope.system_thread_id, "the storage keeps the system thread id of the tree");
@@ -236,7 +236,7 @@ int main()
 	Check(Collect(mapping, stored_scope, 1) == Collect(mapping, scope, 1), "the stored view matches the queries of the tree");
 
 	// A storage which is kept is reused for the next tree instead of being created again.
-	ThreadCPUEventStorage reused_storage;
+	ThreadCPUEvent reused_storage;
 	Check(reused_storage.events.empty(), "a default storage carries no event");
 	reused_storage.Assign(scope);
 	ThreadCPUEventView reused_scope = reused_storage;
@@ -267,14 +267,14 @@ int main()
 	Check(!time_mapping.IsThreadTimeMatched(ThreadID{ 9 }, time_span(3.0, 5.0)), "no query matches the thread and the range");
 
 	// The overload with the stack tree reads the thread and the time range from it.
-	ThreadCPUEvent late_events[] = {
+	ThreadCPUEventEntry late_events[] = {
 		{ EventID{ 1 }, DurationSec{ 3.0 }, 0 },
 		{ EventID{}, DurationSec{ 5.0 }, 0 },
 	};
 	ThreadCPUEventView late_scope{
 		ThreadID{ 2 },
 		ThreadSystemID{ 2 },
-		std::span<ThreadCPUEvent const>{ late_events },
+		std::span<ThreadCPUEventEntry const>{ late_events },
 		1
 	};
 

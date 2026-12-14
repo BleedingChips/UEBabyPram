@@ -36,9 +36,9 @@ export namespace UEBabyPram::InsightFilter
 	// The tree is analyzed by two stages of tasks which run beside the thread which parses the trace, so a tree never
 	// blocks the parse loop:
 	//
-	// - OnCPUStackTree() only tests the thread and the time of the queries, and it copies the tree into a
-	//   ThreadCPUEventStorage, which is what makes it outlive the storage of the analysis, and puts it into the queue
-	//   of the matching stage. It returns at once.
+	// - OnCPUStackTree() only tests the thread and the time of the queries, then moves the ThreadCPUEvent into the
+	//   queue of the matching stage and gives the ParserThreadTimeLine a recycled empty tree to fill again. It returns
+	//   at once.
 	// - AsyncQueryMatchingFunction() consumes the stored trees, matches them, and resolves the name and the exclude
 	//   time of every occurrence while the events of the tree are alive. The occurrences are grouped by the recording
 	//   task which owns the shard of their name (see GetStatisticShard), and handed to the queue of that task, together
@@ -202,7 +202,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		// Only the threads which a query counts are analyzed, and the game thread as well in the detailed mode,
@@ -275,7 +275,7 @@ export namespace UEBabyPram::InsightFilter
 		// returned when the tree carries no occurrence which has to be recorded, and the walk context is the scratch
 		// of the walk, so it is reused for every tree.
 		bool MatchEventStorage(
-			ThreadCPUEventStorage& event_storage,
+			ThreadCPUEvent& event_storage,
 			QueryMatchingContext& walk_context,
 			std::span<OccurrenceStorage> shard_storages
 		);
@@ -409,12 +409,12 @@ export namespace UEBabyPram::InsightFilter
 		// The trees which the parse thread stored and which the matching tasks have not consumed yet, and the storages
 		// which are empty and can be filled again, so a tree does not allocate its storage every time.
 		std::mutex reused_mutex;
-		std::vector<ThreadCPUEventStorage> reused_event_storage;
+		std::vector<ThreadCPUEvent> reused_event_storage;
 
 		std::mutex event_view_mutex;
 		// The trees which the parse thread stored and which the matching tasks have not consumed yet. The queue is a
 		// deque, because a matching task takes the trees from its front one by one in the order of the parse loop.
-		std::deque<ThreadCPUEventStorage> pending_event_storage;
+		std::deque<ThreadCPUEvent> pending_event_storage;
 
 		// The occurrences which the matching tasks produced, one queue per recording task: a matching task puts an
 		// occurrence into the queue of the task which owns the shard of its statistic, so a queue is read by one task.

@@ -416,7 +416,7 @@ export namespace UEBabyPram::InsightParser
 		Potato::Document::DocumentReader& reader;
 	};
 
-	struct ThreadCPUEvent
+	struct ThreadCPUEventEntry
 	{
 		EventID event_id;
 		DurationSec time;
@@ -427,7 +427,7 @@ export namespace UEBabyPram::InsightParser
 	{
 		ThreadID thread_id;
 		ThreadSystemID system_thread_id;
-		std::span<ThreadCPUEvent const> view;
+		std::span<ThreadCPUEventEntry const> view;
 		// The largest depth of the events of the tree: the root carries 0, and the deepest event carries the count
 		// of the levels which the tree has minus one. The parser fills it when the tree is completed, and the views
 		// which are copied from a tree carry it as well. It is 0 for a view which was not built from a tree.
@@ -537,30 +537,35 @@ export namespace UEBabyPram::InsightParser
 		}
 	};
 
-	// The persistent version of the view of one stack tree (see ThreadCPUEventView).
+	// The owning version of the view of one stack tree (see ThreadCPUEventView).
 	//
-	// A view only points into the storage of the analysis, which is reused as soon as the stack tree is analyzed, so
-	// a tree which has to outlive the analysis is copied into a storage, which owns the events. A storage is built
-	// from a view, and it is converted back into a view which points into its own events, so a reader reads a stored
-	// tree exactly the way it reads the tree which the parser received.
-	struct ThreadCPUEventStorage
+	// A view only points into the events of a ThreadCPUEvent which the parser builds, and the ParserThreadTimeLine
+	// hands the owning tree to the parser as an lvalue reference. A parser can read the tree through the view, or it
+	// can move the tree into its own queue for the asynchronous tasks. A tree which a parser moves out of the
+	// reference is replaced by an empty tree in the reference, so the ParserThreadTimeLine can fill it again for the
+	// next tree without allocating its events every time.
+	struct ThreadCPUEvent
 	{
-		ThreadCPUEventStorage(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+		ThreadCPUEvent(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
 			: events(resource) {}
+		ThreadCPUEvent(ThreadID thread_id, ThreadSystemID system_thread_id, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+			: thread_id(thread_id)
+			, system_thread_id(system_thread_id)
+			, events(resource) {}
 		// Copy the events of the tree and the identity of its thread out of the view.
-		ThreadCPUEventStorage(ThreadCPUEventView event_view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+		ThreadCPUEvent(ThreadCPUEventView event_view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
 			: thread_id(event_view.thread_id)
 			, system_thread_id(event_view.system_thread_id)
 			, max_depth(event_view.max_depth)
 			, events(event_view.view.begin(), event_view.view.end(), resource) {}
 
-		ThreadCPUEventStorage(ThreadCPUEventStorage const&) = delete;
-		ThreadCPUEventStorage& operator=(ThreadCPUEventStorage const&) = delete;
-		ThreadCPUEventStorage(ThreadCPUEventStorage&&) = default;
-		ThreadCPUEventStorage& operator=(ThreadCPUEventStorage&&) = default;
+		ThreadCPUEvent(ThreadCPUEvent const&) = delete;
+		ThreadCPUEvent& operator=(ThreadCPUEvent const&) = delete;
+		ThreadCPUEvent(ThreadCPUEvent&&) = default;
+		ThreadCPUEvent& operator=(ThreadCPUEvent&&) = default;
 
 		// Replace the stored tree with the tree of the view, the storage is reused instead of being created again.
-		ThreadCPUEventStorage& Assign(ThreadCPUEventView event_view)
+		ThreadCPUEvent& Assign(ThreadCPUEventView event_view)
 		{
 			thread_id = event_view.thread_id;
 			system_thread_id = event_view.system_thread_id;
@@ -569,13 +574,22 @@ export namespace UEBabyPram::InsightParser
 			return *this;
 		}
 
-		// The view of the stored tree, it stays valid while the storage is alive and is not changed.
+		// Clear the tree for the next one, the capacity of the events stays so the next tree reuses it.
+		void Reset()
+		{
+			thread_id = ThreadID{};
+			system_thread_id = ThreadSystemID{};
+			max_depth = 0;
+			events.clear();
+		}
+
+		// The view of the stored tree, it stays valid while the tree is alive and is not changed.
 		operator ThreadCPUEventView() const
 		{
 			return ThreadCPUEventView{
 				thread_id,
 				system_thread_id,
-				std::span<ThreadCPUEvent const>{ events },
+				std::span<ThreadCPUEventEntry const>{ events },
 				max_depth
 			};
 		}
@@ -585,7 +599,7 @@ export namespace UEBabyPram::InsightParser
 		// The largest depth of the stored tree, which is described by ThreadCPUEventView::max_depth.
 		std::size_t max_depth = 0;
 		// The events of the stored tree, which the view of the storage points into.
-		std::pmr::vector<ThreadCPUEvent> events;
+		std::pmr::vector<ThreadCPUEventEntry> events;
 	};
 
 	// The recorder of the frames of the game thread.
@@ -739,8 +753,8 @@ export namespace UEBabyPram::InsightParser
 
 	struct ParserThreadTimeLine : public ThreadTimeLineInterface
 	{
-		ParserThreadTimeLine(ThreadID thread_id, ThreadSystemID thread_system_id, ParserInterface& reference) 
-			: thread_id(thread_id), thread_system_id(thread_system_id), reference(reference) {}
+		ParserThreadTimeLine(ThreadID thread_id, ThreadSystemID thread_system_id, ParserInterface& reference)
+			: thread_id(thread_id), thread_system_id(thread_system_id), event(thread_id, thread_system_id), reference(reference) {}
 		virtual void AppendBeginEvent(double start_time, std::uint32_t event_id) override;
 		virtual void AppendEndEvent(double end_time) override;
 		ThreadID thread_id;
@@ -748,9 +762,11 @@ export namespace UEBabyPram::InsightParser
 		std::optional<std::size_t> frame_id;
 		std::size_t depth = 0;
 		// The largest depth which an event of the tree which is being built has carried, it is reset when the tree is
-		// completed and handed to the ThreadCPUEventView.
+		// completed and handed to the parser as a ThreadCPUEvent.
 		std::size_t max_depth = 0;
-		std::vector<ThreadCPUEvent> stacks;
+		// The tree which is being built. The parser receives it as an lvalue reference, and a parser which moves it
+		// into its queue replaces it with a recycled tree, so the next tree still has a storage to fill.
+		ThreadCPUEvent event;
 		DurationSec last_time = DurationSec::zero();
 		ParserInterface& reference;
 		~ParserThreadTimeLine();
@@ -805,7 +821,7 @@ export namespace UEBabyPram::InsightParser
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override { return false; }
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) {}
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) {}
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) {}
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) {}
 		// Called when a CPU event spec ("CpuProfiler/EventSpec") is discovered.
 		// Requires ParserRequireFlag::EVENT_SPEC, it is not called without that flag.
 		// Note: the same event_name may correspond to multiple EventIDs (the same name can be

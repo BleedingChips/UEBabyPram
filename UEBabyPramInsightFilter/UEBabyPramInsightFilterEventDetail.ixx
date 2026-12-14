@@ -67,8 +67,8 @@ export namespace UEBabyPram::InsightFilter
 		// One saved stack tree: the storage of the events of the whole tree and the listener which collects the
 		// context switch events of the time range of the stack tree, so the time which the thread spent off the CPU
 		// is reported for the view and for every event of it. The view which the parser receives only points into
-		// the storage of the analysis, so the events are copied into the storage of the saved view (see
-		// ThreadCPUEventStorage), and the saved view can be reported after the analysis is done.
+		// the events of the parser's tree, so the events are copied into the storage of the saved view (see
+		// ThreadCPUEvent), and the saved view can be reported after the analysis is done.
 		struct StoredView
 		{
 			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
@@ -78,7 +78,7 @@ export namespace UEBabyPram::InsightFilter
 			DurationSec duration = DurationSec::zero();
 			// The events of the saved stack tree and the identity of its thread, the report converts it back into a
 			// view of the whole tree.
-			ThreadCPUEventStorage storage;
+			ThreadCPUEvent storage;
 			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
 		};
 
@@ -89,7 +89,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
-		virtual void OnCPUStackTree(ThreadCPUEventView event_scope) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		// The context switch events are streamed to the listeners of the saved stack trees.
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;

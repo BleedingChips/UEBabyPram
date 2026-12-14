@@ -125,8 +125,9 @@ namespace UEBabyPram::InsightFilter
 		return IsThreadRequired(thread_info->thread_id);
 	}
 
-	void EventFlameGraphParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void EventFlameGraphParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
+		ThreadCPUEventView event_scope = event;
 		if (event_scope.view.empty())
 		{
 			return;

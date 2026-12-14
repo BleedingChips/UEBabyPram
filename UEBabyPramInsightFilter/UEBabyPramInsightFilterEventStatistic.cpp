@@ -286,8 +286,9 @@ namespace UEBabyPram::InsightFilter
 		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
 	}
 
-	void EventStatisticParser::OnCPUStackTree(ThreadCPUEventView event_scope)
+	void EventStatisticParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
+		ThreadCPUEventView event_scope = event;
 		// The frames of the game thread are only collected in the detailed mode, because the game frame statistics of
 		// the occurrences are their only reader.
 		if (detailed)
@@ -296,7 +297,7 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The quick test of the analysis: a tree of a thread which no query counts, or in a time range which no query
-		// counts, carries no occurrence, so it is dropped before its events are copied.
+		// counts, carries no occurrence, so it is left to the timeline to reuse.
 		auto time_range = event_scope.GetTimeRange();
 		if (!time_range)
 		{
@@ -308,25 +309,24 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		// The view of the tree only points into the storage of the analysis, which is reused as soon as the tree is
-		// analyzed, so the tree is copied into a storage, and the matching task is the one which reads it. The storage
-		// of a tree which was analyzed is filled again instead of being created again.
-		ThreadCPUEventStorage event_storage{ &shared_resource };
+		// The tree is moved into the queue instead of being copied, and the timeline is given a recycled empty tree
+		// for the next tree. The matching task returns the processed tree to the reuse list.
+		ThreadCPUEvent replacement;
 		{
 			std::lock_guard lock(reused_mutex);
 			if (!reused_event_storage.empty())
 			{
-				event_storage = std::move(reused_event_storage.back());
+				replacement = std::move(reused_event_storage.back());
 				reused_event_storage.pop_back();
 			}
 		}
 
-		event_storage.Assign(event_scope);
-
 		{
 			std::lock_guard lock(event_view_mutex);
-			pending_event_storage.push_back(std::move(event_storage));
+			pending_event_storage.push_back(std::move(event));
 		}
+
+		event = std::move(replacement);
 	}
 
 	void EventStatisticParser::MatchOccurrences(
@@ -396,7 +396,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	bool EventStatisticParser::MatchEventStorage(
-		ThreadCPUEventStorage& event_storage,
+		ThreadCPUEvent& event_storage,
 		QueryMatchingContext& walk_context,
 		std::span<OccurrenceStorage> shard_storages
 	)
@@ -898,7 +898,7 @@ namespace UEBabyPram::InsightFilter
 		bool has_consumed = false;
 		for (;;)
 		{
-			ThreadCPUEventStorage event_storage;
+			ThreadCPUEvent event_storage;
 			{
 				std::lock_guard lock(event_view_mutex);
 				if (pending_event_storage.empty())
@@ -1112,7 +1112,7 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The analysis is over, so every tree which is still queued is analyzed here, in the order of the parse loop.
-		std::deque<ThreadCPUEventStorage> event_storages;
+		std::deque<ThreadCPUEvent> event_storages;
 		{
 			std::lock_guard lock(event_view_mutex);
 			event_storages.swap(pending_event_storage);
