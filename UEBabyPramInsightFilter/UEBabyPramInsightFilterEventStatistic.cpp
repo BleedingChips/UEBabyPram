@@ -75,6 +75,24 @@ namespace UEBabyPram::InsightFilter
 			return occurrences.back().time_range.Size();
 		}
 
+		// The printer which collects the lines of one statistic into a buffer, so the lines are formatted by the
+		// printing tasks and written by this thread in the order of the report.
+		struct StringLogPrinter : public Potato::Log::LogPrinter
+		{
+			explicit StringLogPrinter(std::pmr::wstring& target)
+				: target(target) {}
+
+			virtual void Print(Potato::Log::FormatedSystemTime, Potato::Log::LogLevel, std::pmr::wstring const& message) override
+			{
+				target.append(message);
+			}
+
+			virtual void AddLogPrinterRef() const override {}
+			virtual void SubLogPrinterRef() const override {}
+
+			std::pmr::wstring& target;
+		};
+
 	}
 
 	EventStatisticParser::EventStatisticParser(Config in_config)
@@ -90,6 +108,7 @@ namespace UEBabyPram::InsightFilter
 		, top_count(in_config.top_count)
 		, top_occurrence_buffer_limit(GetTopNBufferLimit(in_config.top_count))
 		, duration_bucket_count(in_config.duration_bucket_count)
+		, max_output_count(in_config.max_output_count)
 		, detailed(in_config.detailed)
 		, csv_path(std::move(in_config.csv_path))
 	{
@@ -150,12 +169,9 @@ namespace UEBabyPram::InsightFilter
 
 	void EventStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
-		// The thread condition of every query is resolved from the name of the thread once, and the resolution is
-		// guarded because the matching task reads the queries of the same system.
-		{
-			std::unique_lock lock(query_mutex);
-			query_mapping.AddThread(thread_id, thread_system_id, thread_name);
-		}
+		// The thread condition of every query is resolved from the name of the thread once, the query system guards
+		// the ids itself because the matching tasks read them.
+		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
 
 		// The frames of the game thread are only collected in the detailed mode.
 		if (detailed)
@@ -175,10 +191,7 @@ namespace UEBabyPram::InsightFilter
 
 		// The event is handed to the queries, and the name which the manager stored for it is published for the
 		// recording task, which only reads the names of the events and never the manager itself.
-		{
-			std::unique_lock lock(query_mutex);
-			query_mapping.AddEvent(id, event_name);
-		}
+		query_mapping.AddEvent(id, event_name);
 
 		{
 			std::unique_lock lock(event_name_mutex);
@@ -207,10 +220,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		{
-			std::unique_lock lock(query_mutex);
-			query_mapping.AddEvent(id, event_name);
-		}
+		query_mapping.AddEvent(id, event_name);
 
 		{
 			std::unique_lock lock(event_name_mutex);
@@ -239,11 +249,7 @@ namespace UEBabyPram::InsightFilter
 		// A query which carries no thread condition counts every thread, so a thread which no query matches carries no
 		// event which has to be counted. The game thread is analyzed as well in the detailed mode, because the frames
 		// which the occurrences are grouped by are its stack trees.
-		bool is_thread_matched = false;
-		{
-			std::shared_lock lock(query_mutex);
-			is_thread_matched = query_mapping.IsThreadMatched(thread_id);
-		}
+		bool is_thread_matched = query_mapping.IsThreadMatched(thread_id);
 
 		return is_thread_matched
 			|| (detailed && game_frame_recoder.IsGameThread(thread_id));
@@ -270,12 +276,9 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
+		if (!query_mapping.IsThreadMatched(thread_info->thread_id))
 		{
-			std::shared_lock lock(query_mutex);
-			if (!query_mapping.IsThreadMatched(thread_info->thread_id))
-			{
-				return;
-			}
+			return;
 		}
 
 		// The streamer is fed by this thread while the recording task creates the listeners of the trees which it
@@ -300,12 +303,9 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
+		if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
 		{
-			std::shared_lock lock(query_mutex);
-			if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
-			{
-				return;
-			}
+			return;
 		}
 
 		// The view of the tree only points into the storage of the analysis, which is reused as soon as the tree is
@@ -342,8 +342,8 @@ namespace UEBabyPram::InsightFilter
 		//
 		// - A merged query replaces every nested match with the outer one, so the nested matches are dropped from the
 		//   tail of the candidate buffer when the outer event is reported.
-		// - A non-merged query counts one occurrence of an event id, so a match which carries a same-id ancestor only
-		//   waits in the buffer until the ancestor drops it; it is a real occurrence when the ancestor is not a match.
+		// - A non-merged query writes every match into the matched list directly and does not deduplicate them, so a
+		//   recursive call with the same event id is counted as well.
 		auto& candidate_occurrences = context.candidate_occurrences;
 		candidate_occurrences.clear();
 		matched_occurrences.clear();
@@ -372,58 +372,24 @@ namespace UEBabyPram::InsightFilter
 				current_query_index = match.query_index;
 			}
 
-			if (match.is_merged)
+			if (!match.is_merged)
 			{
-				// The nested matches are the tail of the buffer, because the events are reported in postorder.
-				while (!candidate_occurrences.empty())
-				{
-					auto const& nested = candidate_occurrences.back();
-					if (!match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range))
-					{
-						break;
-					}
-					candidate_occurrences.pop_back();
-				}
-
-				candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
+				matched_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
 				return;
 			}
 
-			// A same-id nested match is the recursive call which this event replaces.
-			for (std::size_t index = 0; index < candidate_occurrences.size();)
+			// The nested matches are the tail of the buffer, because the events are reported in postorder.
+			while (!candidate_occurrences.empty())
 			{
-				auto const& nested = candidate_occurrences[index];
-				if (
-					nested.event_view.event_id == match.event_view.event_id
-					&& match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range)
-					)
+				auto const& nested = candidate_occurrences.back();
+				if (!match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range))
 				{
-					candidate_occurrences.erase(candidate_occurrences.begin() + index);
-					continue;
-				}
-
-				++index;
-			}
-
-			// A same-id ancestor replaces this match later, so the match only waits in the buffer. A match without such
-			// an ancestor is an occurrence now, it is never compared again.
-			bool has_same_id_ancestor = false;
-			for (auto const& ancestor : match.find_stack)
-			{
-				if (ancestor.event_id == match.event_view.event_id)
-				{
-					has_same_id_ancestor = true;
 					break;
 				}
+				candidate_occurrences.pop_back();
 			}
 
-			if (has_same_id_ancestor)
-			{
-				candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
-			}
-			else {
-				matched_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
-			}
+			candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
 		});
 
 		append_candidates();
@@ -448,12 +414,8 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		// The walk only reads the query system, so it holds the shared lock of the queries, which the parse thread
-		// takes while it resolves a discovered event.
-		{
-			std::shared_lock lock(query_mutex);
-			MatchOccurrences(event_scope, query_mapping, walk_context, walk_context.matched_occurrences);
-		}
+		// The walk only reads the query system, which guards its ids internally.
+		MatchOccurrences(event_scope, query_mapping, walk_context, walk_context.matched_occurrences);
 
 		if (walk_context.matched_occurrences.empty())
 		{
@@ -849,22 +811,28 @@ namespace UEBabyPram::InsightFilter
 		// after every call, so the pipeline is drained eagerly, and a secondary task commits itself after a short delay
 		// when it found nothing, so it does not spin.
 		//
-		// The tasks run on the threads of the context: the parser creates them here, and both of the stage counts stay
-		// below the count of the threads minus one, because the parse thread joins them and the stages share the
-		// threads. The parser keeps the nodes, because the task context only queues them, so a node which commits
-		// itself has to outlive the call which created it.
+		// The tasks run on the threads of the context: the parser creates the threads here. The thread count is
+		// (GetSuggestThreadCount() - 2) clamped to [2, 8), and every stage runs one primary task and (thread count - 2)
+		// secondary tasks with the secondary count capped at max_secondary_task_count. When the thread count is below
+		// 2 no secondary task is added. The parser keeps the nodes, because the task context only queues them, so a node
+		// which commits itself has to outlive the call which created it.
 		task_context = &context;
 
 		std::size_t const suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount();
-		// The parse thread keeps one core, and the tasks share the rest of the machine.
+		// The parse thread and the trace reader keep two cores, and the tasks share the rest of the machine. The
+		// minimum thread count is 2 and the maximum is strictly below 8.
 		std::size_t const thread_count = std::clamp<std::size_t>(
-			suggest_thread_count > 1 ? suggest_thread_count - 1 : 1,
-			3,
-			max_stage_task_count + 2
+			suggest_thread_count > 2 ? suggest_thread_count - 2 : 0,
+			2,
+			7
 		);
-		// Every stage runs on fewer tasks than the threads minus one, so both of the stages fit into the machine at
-		// once, and no stage is left without a task.
-		std::size_t const stage_task_count = std::clamp<std::size_t>(thread_count - 2, 1, max_stage_task_count);
+		// Every stage runs one primary task and (threads - 2) secondary tasks, and the secondary tasks are capped at
+		// max_secondary_task_count. A thread count which is below 2 adds no secondary task.
+		std::size_t const secondary_task_count = std::min<std::size_t>(
+			thread_count > 2 ? thread_count - 2 : 0,
+			max_secondary_task_count
+		);
+		std::size_t const stage_task_count = 1 + secondary_task_count;
 
 		// The command line creates one thread of the context before this is called, so only the others are created
 		// here, and a context which refuses them keeps the tasks on the threads which it carries.
@@ -1607,13 +1575,22 @@ namespace UEBabyPram::InsightFilter
 				}
 			}
 
+			// The rows are ordered by the mean duration of the event, the largest one first, and the count of the
+			// reported events is limited by max_output_count.
 			std::sort(statistics.begin(), statistics.end(), [](auto const& left, auto const& right) {
-				if (left.second->total_duration != right.second->total_duration)
+				double left_mean = left.second->total_duration.count() / static_cast<double>(left.second->count);
+				double right_mean = right.second->total_duration.count() / static_cast<double>(right.second->count);
+				if (left_mean != right_mean)
 				{
-					return left.second->total_duration > right.second->total_duration;
+					return left_mean > right_mean;
 				}
 				return left.first < right.first;
 			});
+
+			if (max_output_count != 0 && statistics.size() > max_output_count)
+			{
+				statistics.resize(max_output_count);
+			}
 
 			bool is_merged = IsMergedKind(queries[query_index].node.kind);
 			for (auto const& [statistic_name, statistic] : statistics)
@@ -1685,26 +1662,80 @@ namespace UEBabyPram::InsightFilter
 			// The values of the map of the query, keyed by the name of the event.
 			auto const& statistics = event_statistics[query_index];
 
-			std::size_t counted_event_count = 0;
+			std::vector<std::pair<std::u8string_view, EventStatistic const*>> entries;
+			entries.reserve(statistics.size());
 			for (auto const& entry : statistics)
 			{
 				if (entry.second->count != 0)
 				{
-					++counted_event_count;
+					entries.emplace_back(entry.first, entry.second.get());
 				}
 			}
 
-			if (counted_event_count == 0)
+			if (entries.empty())
 			{
 				continue;
+			}
+
+			std::size_t const counted_event_count = entries.size();
+
+			// The events are printed from the largest mean duration to the smallest one, and the count of the
+			// reported events is limited by max_output_count.
+			std::sort(entries.begin(), entries.end(), [](auto const& left, auto const& right) {
+				double left_mean = left.second->total_duration.count() / static_cast<double>(left.second->count);
+				double right_mean = right.second->total_duration.count() / static_cast<double>(right.second->count);
+				if (left_mean != right_mean)
+				{
+					return left_mean > right_mean;
+				}
+				return left.first < right.first;
+			});
+
+			if (max_output_count != 0 && entries.size() > max_output_count)
+			{
+				entries.resize(max_output_count);
 			}
 
 			OutputLog<L"        <{}> Event(s):">(printer, counted_event_count);
 
 			bool is_merged = IsMergedKind(queries[query_index].node.kind);
-			for (auto const& entry : statistics)
+
+			// The lines of the events are formatted by several tasks, and this thread writes them in the order of
+			// the report, so the output stays ordered while the formatting runs in parallel.
+			std::pmr::memory_resource* buffer_resource = printer.GetSynchronizedPoolResource();
+			std::vector<std::pmr::wstring> buffers;
+			buffers.reserve(entries.size());
+			for (std::size_t index = 0; index < entries.size(); ++index)
 			{
-				PrintEventStatistic(printer, *entry.second, entry.first, is_merged);
+				buffers.emplace_back(buffer_resource);
+			}
+
+			std::size_t const task_count = std::max<std::size_t>(recording_task_count, 1);
+			RunParallelChunks(
+				task_context,
+				task_count,
+				entries.size(),
+				[&](std::size_t begin, std::size_t end)
+				{
+					for (std::size_t index = begin; index < end; ++index)
+					{
+						StringLogPrinter line_printer{ buffers[index] };
+						PrintEventStatistic(
+							line_printer,
+							*entries[index].second,
+							entries[index].first,
+							is_merged
+						);
+					}
+				}
+			);
+
+			for (auto const& buffer : buffers)
+			{
+				if (!buffer.empty())
+				{
+					printer.Print(Potato::Log::FormatedSystemTime{}, Potato::Log::LogLevel::Log, buffer);
+				}
 			}
 		}
 

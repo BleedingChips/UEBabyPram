@@ -25,11 +25,13 @@ export namespace UEBabyPram::InsightFilter
 	// nested inside another match is counted too; a child whose id equals the id of its parent is not counted. The P
 	// and the C conditions only select the matches.
 	//
-	// One stack tree is analyzed in two steps: MatchOccurrences() collapses the nested matches of the tree into the
-	// occurrences which are counted, and the recording accumulates every occurrence directly into the statistic of the
-	// name of its event. The statistics of a query are kept by EventStatisticMap, keyed by the event name which the
-	// event manager stores for the id, and a merged element keys its single name (see merged_event_names), so no
-	// statistic is merged by name after the analysis.
+	// One stack tree is analyzed in two steps: MatchOccurrences() writes the matches of the tree which are counted into
+	// the occurrences, and the recording accumulates every occurrence directly into the statistic of the name of its
+	// event. A merged element collapses its nested matches into the outer one, while a non-merged element writes every
+	// match directly and does not deduplicate them, so a recursive call with the same event id is counted as well. The
+	// statistics of a query are kept by EventStatisticMap, keyed by the event name which the event manager stores for
+	// the id, and a merged element keys its single name (see merged_event_names), so no statistic is merged by name
+	// after the analysis.
 	//
 	// The tree is analyzed by two stages of tasks which run beside the thread which parses the trace, so a tree never
 	// blocks the parse loop:
@@ -49,8 +51,10 @@ export namespace UEBabyPram::InsightFilter
 	// short delay, so the pipeline is drained eagerly while the idle secondary tasks do not spin. Both of the stages
 	// are asked to finish at the end of the analysis, which waits for them (see AllAnalyzeDone).
 	//
-	// The matches of one query inside one tree are collapsed first: two matches of the same event whose time ranges
-	// overlap are the same call, so only the longest of them is counted. The matches of two queries are never compared.
+	// The matches of a merged element inside one tree are collapsed first: every nested match which the outer match
+	// contains is dropped, so the merged statistic counts the outer match once. The matches of a non-merged element are
+	// never collapsed or deduplicated: every match which the query system reports is one occurrence. The matches of two
+	// queries are never compared.
 	//
 	// An occurrence is accumulated into the count, the total duration and the total exclude time, and into the stored
 	// durations and time ranges which the median, the standard deviation, the histogram, the game frame statistics and
@@ -74,6 +78,9 @@ export namespace UEBabyPram::InsightFilter
 			// How many buckets the histogram of the duration of the single occurrence carries, it is only built when
 			// the count of the occurrences of an event is greater than top_count.
 			std::size_t duration_bucket_count = 5;
+			// How many events of a query the report prints, ordered by the mean duration from the largest one. 0
+			// prints every event.
+			std::size_t max_output_count = 100000;
 			// The path of the CSV file which the statistics are written into instead of the text report. Every
 			// statistic which carries an occurrence is one row, the content is UTF-8 and the fields follow RFC 4180.
 			std::optional<std::filesystem::path> csv_path;
@@ -249,8 +256,8 @@ export namespace UEBabyPram::InsightFilter
 		// and the walk only reads the query system, so it needs no state of the parser.
 		//
 		// The walk reports the events of the tree in postorder, which is what the candidate buffer is for: a merged
-		// query replaces every nested match with the outer one, a non-merged query keeps one occurrence of an event id
-		// and drops the matches which a same-id ancestor replaces (the recursive calls).
+		// query replaces every nested match with the outer one, while a non-merged query writes every match into the
+		// matched list directly without deduplicating them.
 		static void MatchOccurrences(
 			ThreadCPUEventView event_scope,
 			EventQueryMapping const& query_mapping,
@@ -368,9 +375,11 @@ export namespace UEBabyPram::InsightFilter
 		// tree; a matching task keeps its own context (see QueryMatchingContext).
 		QueryMatchingContext query_matching_context;
 
-		// The analysis runs on several tasks of every stage, and it archives the statistics on several tasks as well:
-		// this is the largest count of tasks of one stage, which is also the count of the shards of the statistics.
-		static constexpr std::size_t max_stage_task_count = 4;
+		// Every stage runs one primary task and at most this many secondary tasks, so this is the largest count of
+		// secondary tasks of one stage. It is also the largest count of tasks of one stage minus the primary one.
+		static constexpr std::size_t max_secondary_task_count = 4;
+		// The largest count of tasks of one stage, which is also the count of the shards of the statistics.
+		static constexpr std::size_t max_stage_task_count = 1 + max_secondary_task_count;
 
 		// How many tasks every stage runs on, see OnTaskContext.
 		std::size_t matching_task_count = 1;
@@ -413,11 +422,8 @@ export namespace UEBabyPram::InsightFilter
 		std::array<std::deque<OccurrenceStorage>, max_stage_task_count> pending_occurrence_storage;
 		std::array<std::deque<OccurrenceStorage>, max_stage_task_count> reused_occurrence_storage;
 
-		// The query system and the names of the events are written by the parse thread while the tasks read them, so
-		// both of them are guarded: the queries are read by the quick test of every tree and by the match walk, the
-		// names are read by the matching of every tree. The guards are mutable, because the quick test is asked by the
-		// engine through a const interface.
-		mutable std::shared_mutex query_mutex;
+		// The names of the events are written by the parse thread while the tasks read them, so they are guarded by
+		// this lock. The query system guards itself (see EventQueryMapping), so it needs no lock here.
 		mutable std::shared_mutex event_name_mutex;
 		// The name which the event manager stored for the id, which is published here when the event is discovered.
 		// The manager itself is only written by the parse thread, so a task reads the name of an event from this map
@@ -430,6 +436,8 @@ export namespace UEBabyPram::InsightFilter
 		std::size_t top_occurrence_buffer_limit = 5;
 		// The count of the buckets of the histogram of the duration of the single occurrence.
 		std::size_t duration_bucket_count = 5;
+		// How many events of a query the report prints, see Config::max_output_count.
+		std::size_t max_output_count = 100000;
 		// Whether the detailed statistics are collected, see Config::detailed.
 		bool detailed = false;
 		// The path of the CSV file which the statistics are written into instead of the text report, it is

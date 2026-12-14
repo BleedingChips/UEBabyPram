@@ -156,6 +156,10 @@ export namespace UEBabyPram::InsightFilter
 		// element and is the price of the dedup above. It is a promise of the caller that every id is resolved once
 		// (ex: because the event manager has already deduplicated it), so the id is appended to every matched element
 		// as it is.
+		//
+		// The mapping guards its ids internally: an event which no element records does not change the mapping, so it
+		// returns without taking the write lock and the walks keep their read lock, while an event which has to be
+		// appended takes the write lock. Every method which reads the event or the thread ids takes the read lock.
 		AddEventResult AddEvent(EventID id, std::wstring_view event_name, ExportVisitorT visitor = {}, bool skip_dedup = false);
 		AddEventResult AddEvent(EventID id, std::u8string_view event_name, ExportVisitorT visitor = {}, bool skip_dedup = false);
 		// Resolve one discovered thread against the thread condition of every query, the query which
@@ -164,6 +168,9 @@ export namespace UEBabyPram::InsightFilter
 		// carry the system thread id.
 		void AddThread(ThreadID id, ThreadSystemID system_id, std::string_view thread_name);
 
+		// The queries are immutable after construction except for the event and thread ids which AddEvent() and
+		// AddThread() append, so the metadata of the queries is read without a lock. A caller which reads the ids must
+		// use the locked methods above, or only do so after the analysis stopped mutating the mapping.
 		std::span<Query const> GetQueries() const { return queries; }
 
 		// Whether any query counts the occurrences which happened on the thread. A query which carries no
@@ -220,9 +227,8 @@ export namespace UEBabyPram::InsightFilter
 		// The events of a query are enumerated by a depth first walk of the stack tree: a matched event counts, and
 		// its children are searched as well, so an event which is nested inside another matched event is reported
 		// too, including a child which carries the same event id as its parent. The mapping does not deduplicate
-		// the events; the parser collapses the nested calls, and a merged element reports every nested match with
-		// EventMatch::is_merged set. The behaviour of a merged element and of a non-merged element is therefore the
-		// same in the mapping.
+		// the events; a merged element reports every nested match with EventMatch::is_merged set and its caller
+		// closes them into the outer one, while a non-merged element counts every match directly.
 		//
 		// The time condition is checked first, and the P and the C condition are only evaluated for an event which
 		// the time condition selected. The P chain is matched against the FindResult stack of the walk and the
@@ -290,6 +296,13 @@ export namespace UEBabyPram::InsightFilter
 		// whose list is empty can never match, so the query can not match the tree at all.
 		static bool IsQueryResolvable(Query const& query);
 
+		// The mapping is written by the thread which discovers the events and the threads, and it is read by the
+		// tasks which walk the stack trees. AddEvent() only takes the write lock when it actually appends an id, so
+		// an event which no element records does not stop the readers, and every read method takes the read lock.
+		mutable std::shared_mutex mutex;
+		// The wide name of an event is encoded into this scratch buffer, the guard is only needed when two callers
+		// resolve a wide name at the same time.
+		std::mutex encoded_event_name_mutex;
 		std::pmr::unsynchronized_pool_resource resource;
 		std::pmr::vector<Query> queries;
 		// The matcher needs the event name in UTF-8, the scratch buffer avoids an allocation per event.

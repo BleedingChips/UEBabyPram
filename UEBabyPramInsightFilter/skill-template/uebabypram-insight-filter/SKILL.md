@@ -44,6 +44,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | `-csv, --csv <path>` | 报告写 CSV（`-es`、`-ms`、`-mv`、默认模式） |
 | `-fs, --folded_stack <path>` | `-ef` 折叠栈输出 |
 | `-mlc` / `-tx` / `-dbc` | `-r` 位置数 / `-es` top 数 / `-es` 直方图桶数（默认 256 / 5 / 5） |
+| `-meoc` | `-es` 每个 query 按平均耗时应打印的事件数，0=不限（默认 100000） |
 | `-esd` | `-es` 详细模式：额外统计中位数、标准差、时长直方图、按帧调用次数（默认关闭） |
 | `-mvc` / `-mnc` / `-md` | `-ed`/`-ef` 视图数（10）/ 每视图节点数（100，0=不限）/ 最大深度（8，0=不限） |
 | `-mrf` / `-metc` | 默认模式：保留并详细分析的最长帧数（10）/ 排除时间条数（30）；所有帧都计入总耗时/帧数/帧率 |
@@ -110,7 +111,7 @@ Name:<X>, Count:<?>, Total D:<?>, Mean D:<?>, Total E:<?>, Mean E:<?>
 <0..N> TName:<线程>, D:<?>, E:<?>, CS:<?>, TR: [b, e]
 ```
 
-`D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx 1` 只留最长一次出现。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。默认不统计中位数、标准差、直方图与按帧调用次数；需要这些时加 `-esd`，此时统计行会多出 `Median D`/`Std D`，并打印 `GameFrame Statistics` 与 `Duration Distribution`。
+`D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx 1` 只留最长一次出现。事件按平均耗时从大到小输出，`-meoc` 限制每个 query 打印的事件数（默认 100000，0=不限）。非 merged 的 query 对每个匹配直接计数，不去重（同 id 的递归调用也会计入）；merged 的 `%(^regex^)`/`%%` 仍把嵌套匹配合并成最外层一次。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。默认不统计中位数、标准差、直方图与按帧调用次数；需要这些时加 `-esd`，此时统计行会多出 `Median D`/`Std D`，并打印 `GameFrame Statistics` 与 `Duration Distribution`。
 
 `-csv` 列默认：`QueryIndex, Event, Kind, OccurrenceCount, TotalD_ms, MeanD_ms, TotalE_ms, MeanE_ms, Query`；加 `-esd` 后中间多出 `MedianD_ms, StdD_ms`（`Kind` 为 `Name`/`Regex`，`Query` 是该行所属的 query 文本）。
 

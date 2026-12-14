@@ -132,9 +132,8 @@ export namespace UEBabyPram::InsightFilter
 		Potato::Task::Context* task_context = nullptr;
 		std::size_t analysis_task_count = 1;
 
-		// The query system and the names of the events are written by the parse thread, and the analysis reads the
-		// queries while it runs. The guards are mutable, because the quick test is asked through a const interface.
-		mutable std::shared_mutex query_mutex;
+		// The names of the events are written by the parse thread, and the analysis reads them while it runs. The query
+		// system guards its own ids (see EventQueryMapping), so it needs no lock here.
 		mutable std::shared_mutex event_name_mutex;
 
 		// The statistics of one slot of the tasks, keyed by the id of the event: a task only writes the slot of its own,

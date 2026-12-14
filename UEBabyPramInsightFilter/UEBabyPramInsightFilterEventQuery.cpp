@@ -435,71 +435,160 @@ namespace UEBabyPram::InsightFilter
 			return result;
 		}
 
-		for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
+		// Whether an element has to record the id, which is the only change which AddEvent() can make. The
+		// comparison is done under the read lock, and an event which no element has to record returns without the
+		// write lock, so the walks are not stopped by the events which the query system does not use.
+		auto needs_record = [&](ChainNode const& node)
 		{
-			auto& query = queries[query_index];
-
-			auto add_node = [&](ChainNode& node, bool is_chain)
+			if (node.matcher == nullptr || !IsEventNameMatched(*node.matcher, event_name))
 			{
-				// The element which matches any event carries no regular expression, so no name has to be matched
-				// for it. Only the chain element collects the timing, the elements of the conditions only complete
-				// the condition.
-				if (node.matcher == nullptr)
+				return false;
+			}
+
+			if (skip_dedup)
+			{
+				return true;
+			}
+
+			return std::find(node.event_ids.begin(), node.event_ids.end(), id) == node.event_ids.end();
+		};
+
+		bool has_change = false;
+		{
+			std::shared_lock lock(mutex);
+			for (auto const& query : queries)
+			{
+				if (needs_record(query.node))
 				{
-					result.is_matched = true;
-					if (is_chain && IsStatisticKind(node.kind))
-					{
-						result.is_exported = true;
-						if (visitor)
-						{
-							visitor(id, query_index, 0);
-						}
-					}
-					return;
+					has_change = true;
+					break;
 				}
 
-				// The whole name has to be matched, the same as the name of a thread.
-				if (!IsEventNameMatched(*node.matcher, event_name))
+				for (auto const& node : query.parent_nodes)
 				{
-					return;
-				}
-
-				// The element resolves every id only once: an id which the element already carries is not added
-				// again, and it is neither reported as matched nor exported again, so a name which is discovered
-				// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
-				// which has already deduplicated the events skips the lookup, which is the price of the dedup.
-				if (!skip_dedup)
-				{
-					if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
+					if (needs_record(node))
 					{
-						result.is_marked = true;
-						return;
+						has_change = true;
+						break;
 					}
 				}
+				if (has_change)
+				{
+					break;
+				}
 
-				node.event_ids.push_back(id);
+				for (auto const& node : query.child_nodes)
+				{
+					if (needs_record(node))
+					{
+						has_change = true;
+						break;
+					}
+				}
+				if (has_change)
+				{
+					break;
+				}
+			}
+		}
+
+		std::vector<std::pair<std::size_t, std::size_t>> visitor_calls;
+		if (visitor)
+		{
+			visitor_calls.reserve(4);
+		}
+
+		auto add_node = [&](ChainNode& node, bool is_chain, std::size_t query_index, bool write)
+		{
+			// The element which matches any event carries no regular expression, so no name has to be matched
+			// for it. Only the chain element collects the timing, the elements of the conditions only complete
+			// the condition.
+			if (node.matcher == nullptr)
+			{
 				result.is_matched = true;
-
-				// Only the chain element whose timing is collected exports the event, the elements of the P and the
-				// C condition resolve the condition without exporting anything.
 				if (is_chain && IsStatisticKind(node.kind))
 				{
 					result.is_exported = true;
 					if (visitor)
 					{
-						visitor(id, query_index, 0);
+						visitor_calls.emplace_back(query_index, 0);
 					}
 				}
-			};
-
-			add_node(query.node, true);
-			for (auto& node : query.parent_nodes)
-			{
-				add_node(node, false);
+				return;
 			}
-			for (auto& node : query.child_nodes)
+
+			// The whole name has to be matched, the same as the name of a thread.
+			if (!IsEventNameMatched(*node.matcher, event_name))
 			{
-				add_node(node, false);
+				return;
+			}
+
+			// The element resolves every id only once: an id which the element already carries is not added
+			// again, and it is neither reported as matched nor exported again, so a name which is discovered
+			// more than once (ex: the event of the CPU scope logger) is not exported more than once. The caller
+			// which has already deduplicated the events skips the lookup, which is the price of the dedup.
+			if (!skip_dedup)
+			{
+				if (std::find(node.event_ids.begin(), node.event_ids.end(), id) != node.event_ids.end())
+				{
+					result.is_marked = true;
+					return;
+				}
+			}
+
+			// The read pass never reaches this point for an id which has to be recorded, see needs_record() above.
+			assert(write);
+			if (write)
+			{
+				node.event_ids.push_back(id);
+			}
+			result.is_matched = true;
+
+			// Only the chain element whose timing is collected exports the event, the elements of the P and the
+			// C condition resolve the condition without exporting anything.
+			if (is_chain && IsStatisticKind(node.kind))
+			{
+				result.is_exported = true;
+				if (visitor)
+				{
+					visitor_calls.emplace_back(query_index, 0);
+				}
+			}
+		};
+
+		auto add_all = [&](bool write)
+		{
+			for (std::size_t query_index = 0; query_index < queries.size(); ++query_index)
+			{
+				auto& query = queries[query_index];
+				add_node(query.node, true, query_index, write);
+				for (auto& node : query.parent_nodes)
+				{
+					add_node(node, false, query_index, write);
+				}
+				for (auto& node : query.child_nodes)
+				{
+					add_node(node, false, query_index, write);
+				}
+			}
+		};
+
+		if (has_change)
+		{
+			std::unique_lock lock(mutex);
+			add_all(true);
+		}
+		else {
+			std::shared_lock lock(mutex);
+			add_all(false);
+		}
+
+		// The visitor is called after the lock is released, so it may read the mapping again without a deadlock.
+		if (visitor)
+		{
+			for (auto const& [query_index, node_index] : visitor_calls)
+			{
+				visitor(id, query_index, node_index);
 			}
 		}
 
@@ -508,7 +597,9 @@ namespace UEBabyPram::InsightFilter
 
 	auto EventQueryMapping::AddEvent(EventID id, std::wstring_view event_name, ExportVisitorT visitor, bool skip_dedup) -> AddEventResult
 	{
-		// The matcher needs the name in UTF-8, the event spec carries it in wide characters.
+		// The matcher needs the name in UTF-8, the event spec carries it in wide characters. The scratch buffer is
+		// shared by the callers which resolve a wide name at the same time, so it is guarded by its own lock.
+		std::lock_guard name_lock(encoded_event_name_mutex);
 		encoded_event_name.clear();
 		Potato::Encode::UnicodeEncoder<wchar_t, char8_t>::EncodeTo(
 			event_name,
@@ -524,6 +615,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
+		std::unique_lock lock(mutex);
 		for (auto& query : queries)
 		{
 			// The query which carries no thread condition counts every thread, so it never keeps the ids
@@ -557,6 +649,9 @@ namespace UEBabyPram::InsightFilter
 		MatchVisitorT visitor
 	) const
 	{
+		// The walk reads the ids of every element, so it holds the read lock for the whole walk, which keeps an
+		// AddEvent() which records a new id from changing the lists while the walk searches them.
+		std::shared_lock lock(mutex);
 		if (!visitor || queries.empty())
 		{
 			return false;
@@ -680,6 +775,7 @@ namespace UEBabyPram::InsightFilter
 
 	std::optional<std::size_t> EventQueryMapping::FindMatchedQuery(ThreadCPUEventView event_scope) const
 	{
+		std::shared_lock lock(mutex);
 		if (queries.empty())
 		{
 			return std::nullopt;
@@ -787,6 +883,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::IsTreeInsideTime(std::size_t query_index, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
 	{
+		std::shared_lock lock(mutex);
 		if (query_index >= queries.size())
 		{
 			return true;
@@ -823,6 +920,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::IsThreadMatched(ThreadID thread_id) const
 	{
+		std::shared_lock lock(mutex);
 		for (auto const& query : queries)
 		{
 			if (IsThreadMatched(query, thread_id))
@@ -836,6 +934,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::IsThreadMatched(ThreadSystemID thread_system_id) const
 	{
+		std::shared_lock lock(mutex);
 		for (auto const& query : queries)
 		{
 			if (IsThreadMatched(query, thread_system_id))
@@ -849,6 +948,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool EventQueryMapping::IsTreeTimeMatched(Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
 	{
+		std::shared_lock lock(mutex);
 		for (auto const& query : queries)
 		{
 			if (IsTreeTimeMatched(query, tree_time_range))
@@ -864,6 +964,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		// Only the thread and the time conditions are checked, so a tree which no query can count is dropped without
 		// walking its events. Both of the conditions have to be matched by the same query.
+		std::shared_lock lock(mutex);
 		for (auto const& query : queries)
 		{
 			if (IsThreadMatched(query, thread_id) && IsTreeTimeMatched(query, tree_time_range))

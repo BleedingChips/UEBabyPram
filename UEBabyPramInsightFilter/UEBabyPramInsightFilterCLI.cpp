@@ -60,8 +60,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
     them. Every regular expression matches the whole name of an event. (^regex^) counts every
     matched event by its name, % is the same as (^.*^), %(^regex^) merges every matched event into
     one statistic, and %% is the same as %(^.*^). The matching is recursive: the children of a
-    matched event are searched as well, but a child whose event id is the same as the id of its
-    parent is not counted (its own children are still searched).
+    matched event are searched as well. A non-merged element counts every match, including a child
+    whose event id is the same as the id of its parent, while a merged element collapses its
+    nested matches into the outer one.
     P: and C: take a chain of elements and require the matched event to carry it as its ancestors
     (P) or as its descendants (C); the events which only complete that chain are not counted.
     Time: [a, b] counts an occurrence only when its whole time range is inside the range, (a, b)
@@ -84,10 +85,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 
   -es, --event_stat <query>
       The statistics of the chain element: the count, the total, the mean and the top occurrences
-      (-tx). The detailed fields (the median and the standard deviation of the duration, the
-      duration histogram and the counts of the occurrences inside one game frame) are only
-      collected with -esd, and -dbc sets the bucket count of the histogram. The query may be given
-      more than once, and every query keeps its own statistics.
+      (-tx). The events are ordered by the mean duration, the largest one first, and -meoc limits
+      how many of them are printed per query. The detailed fields (the median and the standard
+      deviation of the duration, the duration histogram and the counts of the occurrences inside
+      one game frame) are only collected with -esd, and -dbc sets the bucket count of the
+      histogram. The query may be given more than once, and every query keeps its own statistics.
 
   -ex, --exclude_stat <query>
       The event names whose highest Exclude Time is the largest, -xt limits how many names are
@@ -165,6 +167,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -mlc, --max_location_count <count>
                                How many event locations -r reports, 0 for no limit, default is 256.
   -tx, --top_count <count>     How many occurrences -es reports in its top list, default is 5.
+  -meoc, --max_event_output_count <count>
+                               How many events -es reports per query, ordered by the mean duration from the
+                               largest one, 0 for no limit, default is 100000.
   -esd, --event_stat_detailed  Collect the detailed -es statistics: the median and the standard
                                deviation of the duration, the duration histogram and the counts of
                                the occurrences inside one game frame. Off by default.
@@ -937,6 +942,31 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 				}
 				else {
 					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -tx --top_count, use -h for detailed help">();
+					return -1;
+				}
+			}
+			else if (
+				argv_string == "-meoc"
+				|| argv_string == "--max_event_output_count"
+				|| argv_string == "--max_output_count"
+				)
+			{
+				if (i + 1 < argc)
+				{
+					std::size_t value = 0;
+					std::string_view sub_argv = argv[i + 1];
+					if (Format::DirectDeformat(sub_argv, value))
+					{
+						statistic_config.max_output_count = value;
+						++i;
+					}
+					else {
+						Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-meoc --max_event_output_count <count> : <{}> is not a valid count, use -h for detailed help">(sub_argv);
+						return -1;
+					}
+				}
+				else {
+					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -meoc --max_event_output_count, use -h for detailed help">();
 					return -1;
 				}
 			}

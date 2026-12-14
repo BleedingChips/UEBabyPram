@@ -76,7 +76,6 @@ namespace UEBabyPram::InsightFilter
 
 	void ExcludeStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
-		std::unique_lock lock(query_mutex);
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
 	}
 
@@ -101,11 +100,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		EventQueryMapping::AddEventResult result;
-		{
-			std::unique_lock lock(query_mutex);
-			result = query_mapping.AddEvent(id, event_name, {}, true);
-		}
+		EventQueryMapping::AddEventResult result = query_mapping.AddEvent(id, event_name, {}, true);
 
 		if (result.is_matched)
 		{
@@ -122,11 +117,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		EventQueryMapping::AddEventResult result;
-		{
-			std::unique_lock lock(query_mutex);
-			result = query_mapping.AddEvent(id, event_name, {}, true);
-		}
+		EventQueryMapping::AddEventResult result = query_mapping.AddEvent(id, event_name, {}, true);
 
 		if (result.is_matched)
 		{
@@ -212,9 +203,7 @@ namespace UEBabyPram::InsightFilter
 		scratch.find_stack.resize(event_scope.max_depth + 1);
 
 		{
-			// The walk only reads the query system, so it holds the shared lock of the queries, which the parse thread
-			// takes while it resolves a discovered event.
-			std::shared_lock query_lock(query_mutex);
+			// The walk only reads the query system, which guards its ids internally.
 			query_mapping.ForEachMatchedEvent(event_scope, scratch.find_stack, [&](EventQueryMapping::EventMatch const& match) {
 			if (match.is_merged)
 			{
@@ -294,12 +283,9 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
+		if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
 		{
-			std::shared_lock lock(query_mutex);
-			if (!query_mapping.IsThreadTimeMatched(event_scope.thread_id, *time_range))
-			{
-				return;
-			}
+			return;
 		}
 
 		tree_queue.Push(event_scope);
@@ -316,7 +302,6 @@ namespace UEBabyPram::InsightFilter
 
 	bool ExcludeStatisticParser::IsThreadRequired(ThreadID thread_id) const
 	{
-		std::shared_lock lock(query_mutex);
 		return query_mapping.IsThreadMatched(thread_id);
 	}
 
