@@ -128,15 +128,14 @@ namespace UEBabyPram::InsightFilter
 			}
 		}
 
-		// Every query carries one statistic map, which is split by the recording tasks when the task context is given
-		// (see OnTaskContext), and one task fills it until then.
+		// Every query carries one shared id-keyed statistic map, which the recording tasks merge their local lists into,
+		// and one name-keyed map which the report reads after the names are resolved.
 		event_statistics.reserve(queries.size());
-		sharded_event_statistics.reserve(queries.size());
+		id_event_statistics.reserve(queries.size());
 		for (std::size_t index = 0; index < queries.size(); ++index)
 		{
 			event_statistics.emplace_back();
-			sharded_event_statistics.emplace_back();
-			sharded_event_statistics.back().emplace_back();
+			id_event_statistics.emplace_back();
 		}
 
 		// The name of the merged statistic of a query is the key of its single statistic and the name which the report
@@ -374,7 +373,7 @@ namespace UEBabyPram::InsightFilter
 
 			if (!match.is_merged)
 			{
-				matched_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
+				matched_occurrences.push_back(Occurrence{ match.event_view, match.query_index, match.exclude_time });
 				return;
 			}
 
@@ -389,7 +388,7 @@ namespace UEBabyPram::InsightFilter
 				candidate_occurrences.pop_back();
 			}
 
-			candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index });
+			candidate_occurrences.push_back(Occurrence{ match.event_view, match.query_index, match.exclude_time });
 		});
 
 		append_candidates();
@@ -398,15 +397,11 @@ namespace UEBabyPram::InsightFilter
 	bool EventStatisticParser::MatchEventStorage(
 		ThreadCPUEvent& event_storage,
 		QueryMatchingContext& walk_context,
-		std::span<OccurrenceStorage> shard_storages
+		OccurrenceStorage& storage
 	)
 	{
 		ThreadCPUEventView event_scope = event_storage;
-
-		for (auto& shard_storage : shard_storages)
-		{
-			shard_storage.occurrences.clear();
-		}
+		storage.occurrences.clear();
 
 		auto time_range = event_scope.GetTimeRange();
 		if (!time_range)
@@ -422,50 +417,29 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		// The exclude time of an occurrence is the time of its subtree without the time of its child events, and it is
-		// read here, while the events of the tree are alive, so the recording of the occurrences does not need them. The
-		// occurrences are grouped by the shard of their event id, which is the recording task which records them; the
-		// name of the statistic is resolved when the analysis is done, so nothing here depends on the discovery order.
-		bool has_occurrence = false;
-		for (auto& occurrence : walk_context.matched_occurrences)
-		{
-			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence.event_view); exclude_statistic)
-			{
-				occurrence.exclude_time = exclude_statistic->active_time;
-			}
-
-			shard_storages[GetStatisticShard(occurrence.event_view.event_id.id)].occurrences.push_back(occurrence);
-			has_occurrence = true;
-		}
-
-		if (!has_occurrence)
+		// The exclude time of every occurrence was resolved by the one-pass walk of ForEachMatchedEvent(), so the
+		// occurrences of the tree stay together in one storage and the recording tasks put the storage into their
+		// local list and merge it into the shared statistics in a batch.
+		if (walk_context.matched_occurrences.empty())
 		{
 			return false;
 		}
 
-		// The identity and the time range of the tree are carried by every shard which records an occurrence of it,
-		// because the listener of the context switch events of a shard is created with the range of the tree.
-		for (auto& shard_storage : shard_storages)
+		for (auto const& occurrence : walk_context.matched_occurrences)
 		{
-			if (!shard_storage.occurrences.empty())
-			{
-				shard_storage.thread_id = event_scope.thread_id;
-				shard_storage.system_thread_id = event_scope.system_thread_id;
-				shard_storage.time_range = *time_range;
-			}
+			storage.occurrences.push_back(occurrence);
 		}
+
+		// The identity and the time range of the tree are carried by the storage, so the listener of its context
+		// switch events is created with the range of the tree.
+		storage.thread_id = event_scope.thread_id;
+		storage.system_thread_id = event_scope.system_thread_id;
+		storage.time_range = *time_range;
 
 		return true;
 	}
 
-	std::size_t EventStatisticParser::GetStatisticShard(std::size_t event_id) const
-	{
-		// The id of the event decides the recording task which records it, so the same id always lands in the same
-		// shard and its statistic has one writer.
-		return recording_task_count <= 1 ? 0 : event_id % recording_task_count;
-	}
-
-	void EventStatisticParser::RecordOccurrences(OccurrenceStorage& storage, std::size_t shard_index)
+	void EventStatisticParser::RecordOccurrencesLocked(OccurrenceStorage& storage)
 	{
 		// The listener is created once for every thread when a query matches every event without a time condition, and
 		// once for every stack tree otherwise, so the events of the thread are collected once instead of once per
@@ -504,7 +478,7 @@ namespace UEBabyPram::InsightFilter
 
 		for (auto const& occurrence : storage.occurrences)
 		{
-			EventStatistic* statistic = GetEventStatistic(occurrence.query_index, shard_index, occurrence.event_view.event_id);
+			EventStatistic* statistic = GetEventStatisticLocked(occurrence.query_index, occurrence.event_view.event_id);
 			if (statistic == nullptr)
 			{
 				continue;
@@ -514,11 +488,10 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	EventStatisticParser::EventStatistic* EventStatisticParser::GetEventStatistic(std::size_t query_index, std::size_t shard_index, EventID id)
+	EventStatisticParser::EventStatistic* EventStatisticParser::GetEventStatisticLocked(std::size_t query_index, EventID id)
 	{
-		// The map of the shard is only written by the recording task which owns it, so neither the map nor the
-		// statistic which it holds needs a lock.
-		auto& statistics = sharded_event_statistics[query_index][shard_index];
+		// The caller holds the statistics lock, so the map and the statistic which it holds are updated under it.
+		auto& statistics = id_event_statistics[query_index];
 
 		// The statistic is created once per id and kept by a shared pointer, so the map never moves it while the
 		// trees are analyzed, and the ids which carry the same name are combined when the analysis is done.
@@ -532,6 +505,52 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		return found->second.get();
+	}
+
+	bool EventStatisticParser::MergeRecordingTask(std::size_t task_index, bool blocking)
+	{
+		auto& state = recording_task_states[task_index];
+		if (state.storages.empty())
+		{
+			return false;
+		}
+
+		// Try to take the statistics lock; when another task holds it the caller keeps accumulating its local list.
+		std::unique_lock lock(statistics_mutex, std::defer_lock);
+		if (blocking)
+		{
+			lock.lock();
+		}
+		else if (!lock.try_lock())
+		{
+			return false;
+		}
+
+		for (auto& storage : state.storages)
+		{
+			RecordOccurrencesLocked(storage);
+		}
+
+		std::vector<OccurrenceStorage> used_storages;
+		used_storages.reserve(state.storages.size());
+		for (auto& storage : state.storages)
+		{
+			used_storages.push_back(std::move(storage));
+		}
+		state.storages.clear();
+		state.occurrence_count = 0;
+		lock.unlock();
+
+		// Give the occurrence storages back to the reuse queue after the statistics lock is released.
+		{
+			std::lock_guard occurrence_lock(occurrence_mutex);
+			for (auto& storage : used_storages)
+			{
+				reused_occurrence_storage.push_back(std::move(storage));
+			}
+		}
+
+		return true;
 	}
 
 	void EventStatisticParser::MergeEventStatistic(EventStatistic& target, EventStatistic& source)
@@ -575,7 +594,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		DurationSec duration = event_view.time_range.Size();
 
-		// The statistic is written by the one recording task which owns its shard, so it needs no lock.
+		// The caller holds the statistics lock while the local list of its recording task is merged.
 
 		// Accumulate the occurrence into the statistic of its name.
 		++statistic.count;
@@ -635,9 +654,9 @@ namespace UEBabyPram::InsightFilter
 		// drain what is left, so whatever the tasks did not consume is analyzed here, before the report is built.
 		FinishPendingAnalysis();
 
-		// Every statistics map was split by the recording tasks while they filled it, and the merge is what the report
-		// reads: the maps carry the same names, so the merge does not combine two statistics.
-		MergeStatisticShards();
+		// Every recording task merged its local list into the shared id-keyed statistics, and the names are resolved
+		// into the map which the report reads now that the whole trace is analyzed.
+		ResolveEventStatistics();
 
 		// The whole trace is analyzed, so the block which is still being written by the streamer is completed and
 		// given to the listeners of the occurrences, which makes them carry the last events of the trace as well.
@@ -840,7 +859,6 @@ namespace UEBabyPram::InsightFilter
 
 		matching_task_count = stage_task_count;
 		recording_task_count = stage_task_count;
-		ResizeStatisticShards();
 
 		analyze_done = false;
 		recorded_done = false;
@@ -910,17 +928,15 @@ namespace UEBabyPram::InsightFilter
 				pending_event_storage.pop_front();
 			}
 
-			// One storage per recording task is filled with the occurrences which that task records, and the storages
-			// which the tasks released are filled again instead of being created again.
-			std::array<OccurrenceStorage, max_stage_task_count> shard_storages;
-			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+			// One storage carries all occurrences of the tree, and a storage which a recording task released is filled
+			// again instead of being created again.
+			OccurrenceStorage occurrence_storage;
 			{
-				std::lock_guard lock(occurrence_mutexes[shard_index]);
-				auto& reused = reused_occurrence_storage[shard_index];
-				if (!reused.empty())
+				std::lock_guard lock(occurrence_mutex);
+				if (!reused_occurrence_storage.empty())
 				{
-					shard_storages[shard_index] = std::move(reused.back());
-					reused.pop_back();
+					occurrence_storage = std::move(reused_occurrence_storage.back());
+					reused_occurrence_storage.pop_back();
 				}
 			}
 
@@ -929,18 +945,17 @@ namespace UEBabyPram::InsightFilter
 			bool const has_occurrence = MatchEventStorage(
 				event_storage,
 				walk_context,
-				std::span<OccurrenceStorage>{ shard_storages.data(), recording_task_count }
+				occurrence_storage
 			);
 
-			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
 			{
-				std::lock_guard lock(occurrence_mutexes[shard_index]);
-				if (has_occurrence && !shard_storages[shard_index].occurrences.empty())
+				std::lock_guard lock(occurrence_mutex);
+				if (has_occurrence && !occurrence_storage.occurrences.empty())
 				{
-					pending_occurrence_storage[shard_index].push_back(std::move(shard_storages[shard_index]));
+					pending_occurrence_storage.push_back(std::move(occurrence_storage));
 				}
 				else {
-					reused_occurrence_storage[shard_index].push_back(std::move(shard_storages[shard_index]));
+					reused_occurrence_storage.push_back(std::move(occurrence_storage));
 				}
 			}
 
@@ -978,38 +993,56 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void EventStatisticParser::AsyncOrrcuenceFunction(std::size_t shard_index, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
+	void EventStatisticParser::AsyncOrrcuenceFunction(std::size_t task_index, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self)
 	{
-		// The occurrences which the matching tasks produced for the shard of this task are accumulated into its
-		// statistics here, one tree at a time, until the queue is empty. The queue of the shard and the statistics of
-		// it are only touched by this task, so the records need no lock.
+		// The task takes the occurrence storages from the shared queue into its local list. The local list is merged
+		// into the shared statistics when it carries more than occurrence_merge_threshold occurrences and the
+		// statistics lock can be taken; when the lock is held by another task the task keeps accumulating.
+		auto& state = recording_task_states[task_index];
 		bool has_recorded = false;
+
+		if (state.occurrence_count > occurrence_merge_threshold)
+		{
+			has_recorded = MergeRecordingTask(task_index, false);
+		}
+
 		for (;;)
 		{
 			OccurrenceStorage occurrence_storage;
 			{
-				std::lock_guard lock(occurrence_mutexes[shard_index]);
-				if (pending_occurrence_storage[shard_index].empty())
+				std::lock_guard lock(occurrence_mutex);
+				if (pending_occurrence_storage.empty())
 				{
 					break;
 				}
 
-				occurrence_storage = std::move(pending_occurrence_storage[shard_index].front());
-				pending_occurrence_storage[shard_index].pop_front();
+				occurrence_storage = std::move(pending_occurrence_storage.front());
+				pending_occurrence_storage.pop_front();
 			}
 
-			RecordOccurrences(occurrence_storage, shard_index);
-
-			std::lock_guard lock(occurrence_mutexes[shard_index]);
-			reused_occurrence_storage[shard_index].push_back(std::move(occurrence_storage));
-
+			state.occurrence_count += occurrence_storage.occurrences.size();
+			state.storages.push_back(std::move(occurrence_storage));
 			has_recorded = true;
+
+			if (state.occurrence_count > occurrence_merge_threshold)
+			{
+				MergeRecordingTask(task_index, false);
+			}
+		}
+
+		// The queue may be empty while the local list is still over its threshold because another task held the lock
+		// during the last attempt; try once more before the task waits.
+		if (state.occurrence_count > occurrence_merge_threshold)
+		{
+			has_recorded = MergeRecordingTask(task_index, false) || has_recorded;
 		}
 
 		// The analysis is done and the matching stage is done as well, so nothing can be queued any more: the queue
-		// was drained above, which are the last of its occurrences, and the task stops.
+		// was drained above, which are the last of its occurrences, and the remaining local list is merged before the
+		// task stops.
 		if (stop_async && analyze_done)
 		{
+			MergeRecordingTask(task_index, true);
 			RetireRecordingTask();
 			return;
 		}
@@ -1026,20 +1059,14 @@ namespace UEBabyPram::InsightFilter
 
 		if (!context.Commit(self, param))
 		{
+			// The task context does not call the task again, so the local list has to be merged before the task
+			// retires.
+			MergeRecordingTask(task_index, true);
 			RetireRecordingTask();
 		}
 	}
 
-	void EventStatisticParser::ResizeStatisticShards()
-	{
-		// The queries are read by the tasks, but nothing runs yet when this is called, so no lock is taken.
-		for (auto& query_statistics : sharded_event_statistics)
-		{
-			query_statistics.resize(recording_task_count);
-		}
-	}
-
-	void EventStatisticParser::MergeStatisticShards()
+	void EventStatisticParser::ResolveEventStatistics()
 	{
 		// The names of the events are resolved here, when the whole trace is analyzed and the table of the names is
 		// complete, so the result does not depend on the order in which the names are discovered and the trees are
@@ -1052,62 +1079,68 @@ namespace UEBabyPram::InsightFilter
 			// A merged element keys its single name, so every id of the query lands in the same statistic.
 			bool const is_merged = IsMergedKind(query_mapping.GetQueries()[query_index].node.kind);
 
-			for (auto& shard_statistics : sharded_event_statistics[query_index])
+			for (auto& entry : id_event_statistics[query_index])
 			{
-				for (auto& entry : shard_statistics)
+				std::u8string_view event_name;
+				if (is_merged)
 				{
-					std::u8string_view event_name;
-					if (is_merged)
+					event_name = merged_event_names[query_index];
+				}
+				else {
+					// An event whose spec is not discovered carries no name, so it is not counted.
+					auto const name = event_names.find(entry.first);
+					if (name == event_names.end() || name->second.empty())
 					{
-						event_name = merged_event_names[query_index];
-					}
-					else {
-						// An event whose spec is not discovered carries no name, so it is not counted.
-						auto const name = event_names.find(entry.first);
-						if (name == event_names.end() || name->second.empty())
-						{
-							continue;
-						}
-
-						event_name = name->second;
+						continue;
 					}
 
-					auto found = merged_statistics.find(event_name);
-					if (found == merged_statistics.end())
-					{
-						merged_statistics.emplace(event_name, std::move(entry.second));
-					}
-					else {
-						MergeEventStatistic(*found->second, *entry.second);
-					}
+					event_name = name->second;
 				}
 
-				shard_statistics.clear();
+				auto found = merged_statistics.find(event_name);
+				if (found == merged_statistics.end())
+				{
+					merged_statistics.emplace(event_name, std::move(entry.second));
+				}
+				else {
+					MergeEventStatistic(*found->second, *entry.second);
+				}
 			}
+
+			id_event_statistics[query_index].clear();
 		}
 	}
 
 	void EventStatisticParser::FinishPendingAnalysis()
 	{
-		// The task context stops the tasks at the end of the trace as well, and a task which it stopped does not drain
-		// the queue behind it any more, so the trees which are still stored are matched and recorded here, and the
-		// occurrences which are still queued are recorded as well. Every task is gone at this point, so everything
-		// below runs on this thread with the buffers of the parser.
-		//
-		// The occurrences are recorded before the trees are matched, because an occurrence of a queue was produced
-		// before the trees which are still stored: the recording keeps the order of the parse loop, so the top N of an
-		// event does not depend on how much of the queue the tasks left behind.
-		for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
+		// The task context stops the tasks at the end of the trace as well, and a task which it stopped may still carry
+		// a local list, so the local lists and the occurrence queue are merged here before the trees which are still
+		// stored are matched and recorded as well. Every task is gone at this point, so everything below runs on this
+		// thread with the buffers of the parser.
 		{
-			std::deque<OccurrenceStorage> occurrence_storages;
+			std::lock_guard lock(statistics_mutex);
+			for (auto& state : recording_task_states)
 			{
-				std::lock_guard lock(occurrence_mutexes[shard_index]);
-				occurrence_storages.swap(pending_occurrence_storage[shard_index]);
+				for (auto& occurrence_storage : state.storages)
+				{
+					RecordOccurrencesLocked(occurrence_storage);
+				}
+				state.storages.clear();
+				state.occurrence_count = 0;
 			}
+		}
 
+		std::deque<OccurrenceStorage> occurrence_storages;
+		{
+			std::lock_guard lock(occurrence_mutex);
+			occurrence_storages.swap(pending_occurrence_storage);
+		}
+
+		{
+			std::lock_guard lock(statistics_mutex);
 			for (auto& occurrence_storage : occurrence_storages)
 			{
-				RecordOccurrences(occurrence_storage, shard_index);
+				RecordOccurrencesLocked(occurrence_storage);
 			}
 		}
 
@@ -1120,23 +1153,18 @@ namespace UEBabyPram::InsightFilter
 
 		for (auto& event_storage : event_storages)
 		{
-			std::array<OccurrenceStorage, max_stage_task_count> shard_storages;
+			OccurrenceStorage occurrence_storage;
 			if (!MatchEventStorage(
 				event_storage,
 				query_matching_context,
-				std::span<OccurrenceStorage>{ shard_storages.data(), recording_task_count }
+				occurrence_storage
 			))
 			{
 				continue;
 			}
 
-			for (std::size_t shard_index = 0; shard_index < recording_task_count; ++shard_index)
-			{
-				if (!shard_storages[shard_index].occurrences.empty())
-				{
-					RecordOccurrences(shard_storages[shard_index], shard_index);
-				}
-			}
+			std::lock_guard lock(statistics_mutex);
+			RecordOccurrencesLocked(occurrence_storage);
 		}
 	}
 

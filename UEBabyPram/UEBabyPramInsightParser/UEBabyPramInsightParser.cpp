@@ -664,8 +664,9 @@ namespace UEBabyPram::InsightParser
 
 	std::size_t ThreadCPUEventView::ForEachEvent(
 		std::span<EventID const> event_ids,
-		std::span<FindResult> stack,
-		EventVisitor visitor) const
+		std::span<EventStackEntry> stack,
+		EventVisitor visitor,
+		bool exclude_time) const
 	{
 		if (!visitor || stack.size() <= max_depth)
 		{
@@ -681,14 +682,25 @@ namespace UEBabyPram::InsightParser
 			auto const& entry = view[index];
 			if (entry.event_id)
 			{
-				// The begin of an event: its FindResult is the entry of its depth, and the entries above it are
-				// stale until a later event of the same depth overwrites them.
+				// The begin of an event: its entry is the entry of its depth, and the entries above it are stale
+				// until a later event of the same depth overwrites them.
 				assert(entry.depth < stack.size());
 				if (entry.depth >= stack.size())
 				{
 					break;
 				}
-				stack[entry.depth] = FindResult{ entry.event_id, index, entry.depth, entry.time };
+
+				auto& target = stack[entry.depth];
+				target.event_id = entry.event_id;
+				target.index_offset = index;
+				target.depth = entry.depth;
+				target.time_point = entry.time;
+				if (exclude_time)
+				{
+					// The last child of a new event has not ended before the event itself begins.
+					target.last_child_end_time = entry.time;
+					target.exclude_time = DurationSec::zero();
+				}
 				valid_size = entry.depth + 1;
 				continue;
 			}
@@ -701,8 +713,30 @@ namespace UEBabyPram::InsightParser
 				continue;
 			}
 
-			FindResult const begin = stack[depth];
+			EventStackEntry begin = stack[depth];
 			valid_size = depth;
+
+			DurationSec duration = DurationSec::zero();
+			if (exclude_time)
+			{
+				// Close the gap from the last child end time of this event to its own end.
+				begin.exclude_time += entry.time - begin.last_child_end_time;
+
+				// The popped event is a child of the parent which is now the last open event on the stack. The
+				// parent excludes the gap from its last child end time to this child's begin and then remembers the
+				// end of this child.
+				if (depth > 0)
+				{
+					auto& parent = stack[depth - 1];
+					parent.exclude_time += begin.time_point - parent.last_child_end_time;
+					parent.last_child_end_time = entry.time;
+				}
+
+				duration = begin.exclude_time;
+			}
+			else {
+				duration = entry.time - begin.time_point;
+			}
 
 			if (
 				!event_ids.empty()
@@ -720,7 +754,7 @@ namespace UEBabyPram::InsightParser
 				depth
 			};
 
-			if (!visitor(event_view, valid_size))
+			if (!visitor(event_view, valid_size, duration))
 			{
 				break;
 			}

@@ -130,11 +130,11 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The form of MatchParentChain() which the one-pass walk uses: the ancestors of the event are the entries
-		// below valid_size of the FindResult stack, from the root to the parent, so no parent event is looked up and
-		// no parent EventView is built. The chain is still tried from its deepest element to its root, and the
+		// below valid_size of the EventStackEntry stack, from the root to the parent, so no parent event is looked up
+		// and no parent EventView is built. The chain is still tried from its deepest element to its root, and the
 		// nearest ancestor which matches an element is the candidate for it.
 		bool MatchParentChainFromStack(
-			std::span<ThreadCPUEventView::FindResult const> stack,
+			std::span<ThreadCPUEventView::EventStackEntry const> stack,
 			std::size_t valid_size,
 			std::pmr::vector<EventQueryMapping::ChainNode> const& chain
 		)
@@ -190,7 +190,7 @@ namespace UEBabyPram::InsightFilter
 		};
 
 		bool MatchParentChainCached(
-			std::span<ThreadCPUEventView::FindResult const> stack,
+			std::span<ThreadCPUEventView::EventStackEntry const> stack,
 			std::size_t valid_size,
 			std::pmr::vector<EventQueryMapping::ChainNode> const& chain,
 			std::size_t depth,
@@ -639,13 +639,13 @@ namespace UEBabyPram::InsightFilter
 	bool EventQueryMapping::ForEachMatchedEvent(ThreadCPUEventView event_scope, MatchVisitorT visitor) const
 	{
 		// The walk needs a stack of the depth of the tree, a caller which walks many trees keeps its own one instead.
-		std::vector<ThreadCPUEventView::FindResult> find_stack(event_scope.max_depth + 1);
+		std::vector<ThreadCPUEventView::EventStackEntry> find_stack(event_scope.max_depth + 1);
 		return ForEachMatchedEvent(event_scope, find_stack, visitor);
 	}
 
 	bool EventQueryMapping::ForEachMatchedEvent(
 		ThreadCPUEventView event_scope,
-		std::span<ThreadCPUEventView::FindResult> find_stack,
+		std::span<ThreadCPUEventView::EventStackEntry> find_stack,
 		MatchVisitorT visitor
 	) const
 	{
@@ -700,7 +700,7 @@ namespace UEBabyPram::InsightFilter
 			event_scope.ForEachEvent(
 				main_node.GetEventIDs(),
 				find_stack,
-				[&](ThreadCPUEventView::EventView const& event_view, std::size_t valid_size)
+				[&](ThreadCPUEventView::EventView const& event_view, std::size_t valid_size, DurationSec exclude_time)
 				{
 					// The P and the C condition are only evaluated for an occurrence which the time condition selects.
 					if (!IsTimeRangeMatched(query, event_view.time_range))
@@ -711,7 +711,7 @@ namespace UEBabyPram::InsightFilter
 					if (
 						!query.parent_nodes.empty()
 						&& !MatchParentChainCached(
-							std::span<ThreadCPUEventView::FindResult const>{ find_stack },
+							std::span<ThreadCPUEventView::EventStackEntry const>{ find_stack },
 							valid_size,
 							query.parent_nodes,
 							event_view.depth,
@@ -734,12 +734,14 @@ namespace UEBabyPram::InsightFilter
 					is_chain_matched = true;
 					visitor(EventMatch{
 						event_view,
+						exclude_time,
 						query_index,
 						is_merged,
-						std::span<ThreadCPUEventView::FindResult const>{ find_stack.data(), valid_size }
+						std::span<ThreadCPUEventView::EventStackEntry const>{ find_stack.data(), valid_size }
 					});
 					return true;
-				}
+				},
+				true
 			);
 		}
 

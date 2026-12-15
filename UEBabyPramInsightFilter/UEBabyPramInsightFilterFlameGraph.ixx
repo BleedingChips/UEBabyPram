@@ -131,7 +131,7 @@ export namespace UEBabyPram::InsightFilter
 		// it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
 		// The scratch stack of the query walk, it is sized for every aggregated tree and reused.
-		std::vector<ThreadCPUEventView::FindResult> find_stack;
+		std::vector<ThreadCPUEventView::EventStackEntry> find_stack;
 		// The storage of the nodes, the node 0 is the synthetic root of the graph.
 		std::pmr::vector<FlameNode> nodes;
 		std::u8string query_text;

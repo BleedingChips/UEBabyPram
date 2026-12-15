@@ -199,17 +199,19 @@ export namespace UEBabyPram::InsightFilter
 		{
 			// The matched event, the view carries its whole subtree and its time range.
 			ThreadCPUEventView::EventView event_view;
+			// The exclude time of the matched event, computed by the one-pass walk of ForEachMatchedEvent().
+			DurationSec exclude_time = DurationSec::zero();
 			// The index of the query which the event belongs to, see GetQueries().
 			std::size_t query_index = 0;
 			// Whether the chain element merges every event which it matches into one statistic. The mapping does
 			// not skip the subtree of a merged match, the caller collapses the nested matches of the same query
 			// with this flag.
 			bool is_merged = false;
-			// The FindResult of the ancestors of the matched event, from the root to its parent, so the count of the
-			// entries is the depth of the event. The matched event itself is not a part of the span, its own result is
-			// the event_view above. The span points into the find_stack of the walk, so it is only valid while the
+			// The EventStackEntry of the ancestors of the matched event, from the root to its parent, so the count of
+			// the entries is the depth of the event. The matched event itself is not a part of the span, its own result
+			// is the event_view above. The span points into the find_stack of the walk, so it is only valid while the
 			// visitor is running.
-			std::span<ThreadCPUEventView::FindResult const> find_stack;
+			std::span<ThreadCPUEventView::EventStackEntry const> find_stack;
 		};
 
 		// The visitor of the matches, the match is only valid while the visitor is running, so it must
@@ -231,22 +233,23 @@ export namespace UEBabyPram::InsightFilter
 		// closes them into the outer one, while a non-merged element counts every match directly.
 		//
 		// The time condition is checked first, and the P and the C condition are only evaluated for an event which
-		// the time condition selected. The P chain is matched against the FindResult stack of the walk and the
+		// the time condition selected. The P chain is matched against the EventStackEntry stack of the walk and the
 		// number of its valid entries, so no parent event is looked up. The results of the P and the C chain are
 		// cached while the walk moves up the tree: a parent chain which did not match stays false for every
 		// ancestor, and a child chain which matched stays true for every ancestor. A cache entry is reused only
 		// while the event contains the event whose result it carries and its depth is smaller.
 		//
-		// The FindResult stack is provided by the caller: it has to carry at least event_scope.max_depth + 1 entries,
-		// and it is filled by the walk, so a caller which walks many trees keeps it as a cache and resizes it for
-		// every tree. The walk only reads the mapping, so several trees may be walked at once with one stack each. The
-		// overload without the stack creates one for the call.
+		// The EventStackEntry stack is provided by the caller: it has to carry at least event_scope.max_depth + 1
+		// entries, and it is filled by the walk, so a caller which walks many trees keeps it as a cache and resizes it
+		// for every tree. The walk only reads the mapping, so several trees may be walked at once with one stack each.
+		// The overload without the stack creates one for the call. The walk asks ForEachEvent() for the exclude time,
+		// so EventMatch::exclude_time carries it without another walk over the subtree of the event.
 		//
 		// True is returned when a chain element of a query matched at least one event whose time, P and C
 		// conditions are satisfied, false when no query matched an event.
 		bool ForEachMatchedEvent(
 			ThreadCPUEventView event_scope,
-			std::span<ThreadCPUEventView::FindResult> find_stack,
+			std::span<ThreadCPUEventView::EventStackEntry> find_stack,
 			MatchVisitorT visitor
 		) const;
 		// The same walk with a stack which is created for the call.

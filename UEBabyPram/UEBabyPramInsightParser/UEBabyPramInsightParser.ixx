@@ -442,6 +442,21 @@ export namespace UEBabyPram::InsightParser
 			operator bool() const { return index_offset != std::numeric_limits<std::size_t>::max(); }
 		};
 
+		// One open Event of the one-pass walk of ForEachEvent(). Besides the data of the event which is needed to
+		// build its EventView, the entry carries the end time of its last child and the exclude time which is
+		// accumulated from the gaps between its children. When the exclude time is not asked for, the two time fields
+		// are not used.
+		struct EventStackEntry
+		{
+			EventID event_id;
+			std::size_t index_offset = std::numeric_limits<std::size_t>::max();
+			std::size_t depth = std::numeric_limits<std::size_t>::max();
+			DurationSec time_point;
+			DurationSec last_child_end_time;
+			DurationSec exclude_time = DurationSec::zero();
+			operator bool() const { return index_offset != std::numeric_limits<std::size_t>::max(); }
+		};
+
 		FindResult FindFirstEventID(std::span<EventID const> event_ids, std::size_t find_offset = 0) const
 		{
 			return FindFirstEventID(event_ids, Potato::Misc::IndexSpan<>{find_offset, std::numeric_limits<std::size_t>::max()});
@@ -478,22 +493,28 @@ export namespace UEBabyPram::InsightParser
 		EventView FindChildEvent(std::span<EventID const> event_id_span, EventView parent_event = {}) const;
 		EventView FindParentEvent(std::span<EventID const> event_id_span, EventView child_event) const;
 
-		// The visitor of ForEachEvent(): the matched event, and the number of FindResult entries which remain valid
-		// in the stack after the event was popped, i.e. the depth of the event and the number of its ancestors.
-		// Returning false stops the walk.
-		using EventVisitor = Potato::TMP::FunctionRef<bool(EventView const&, std::size_t)>;
+		// The visitor of ForEachEvent(): the matched event, the number of EventStackEntry entries which remain valid
+		// in the stack after the event was popped (the depth of the event and the number of its ancestors), and the
+		// time which the caller asked for: the exclude time when exclude_time is true, the occurrence time
+		// (the duration of the event) otherwise. Returning false stops the walk.
+		using EventVisitor = Potato::TMP::FunctionRef<bool(EventView const&, std::size_t, DurationSec)>;
 
 		// Walk the whole call tree once and visit every event whose id is in event_ids, or every event when
 		// event_ids is empty. The begin of an event is pushed into stack at its depth, and the end marker of the
-		// event pops it and builds its EventView. The visitor is called with that view and the number of stack
-		// entries which remain valid after the pop, so the ancestors of the event are stack[0..depth). The stack
-		// has to carry at least max_depth + 1 entries. The walk stops when the visitor returns false, and the
-		// number of matched events is returned, including the event which stopped the walk. A view without a
-		// visitor matches no event.
+		// event pops it and builds its EventView. The visitor is called with that view, the number of stack entries
+		// which remain valid after the pop (the ancestors of the event are stack[0..depth)), and the occurrence time
+		// or the exclude time. The stack has to carry at least max_depth + 1 entries. When exclude_time is true, the
+		// walk accumulates the exclude time on the stack: a stack entry starts with its last child end time at the
+		// begin of the event, every popped child adds the gap from the parent's last child end time to the child's
+		// begin to the parent and moves the parent's last child end time to the child's end, and the popped event adds
+		// the gap from its last child end time to its own end before it is reported. The walk stops when the visitor
+		// returns false, and the number of matched events is returned, including the event which stopped the walk.
+		// A view without a visitor matches no event.
 		std::size_t ForEachEvent(
 			std::span<EventID const> event_ids,
-			std::span<FindResult> stack,
-			EventVisitor visitor) const;
+			std::span<EventStackEntry> stack,
+			EventVisitor visitor,
+			bool exclude_time = false) const;
 
 		struct ExcludeTimeStatis
 		{

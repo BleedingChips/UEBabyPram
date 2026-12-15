@@ -86,12 +86,18 @@ export namespace UEBabyPram::InsightFilter
 		// occurrences which are counted, and the stack of the query walk.
 		struct AnalysisScratch
 		{
+			struct MatchedOccurrence
+			{
+				ThreadCPUEventView::EventView event_view;
+				DurationSec exclude_time = DurationSec::zero();
+			};
+
 			AnalysisScratch(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
 				: candidate_occurrences(resource), matched_occurrences(resource), find_stack(resource) {}
 
-			std::pmr::vector<ThreadCPUEventView::EventView> candidate_occurrences;
-			std::pmr::vector<ThreadCPUEventView::EventView> matched_occurrences;
-			std::pmr::vector<ThreadCPUEventView::FindResult> find_stack;
+			std::pmr::vector<MatchedOccurrence> candidate_occurrences;
+			std::pmr::vector<MatchedOccurrence> matched_occurrences;
+			std::pmr::vector<ThreadCPUEventView::EventStackEntry> find_stack;
 		};
 
 		// How many tasks the analysis may run on, which is also the count of the shards of the statistics. The tasks

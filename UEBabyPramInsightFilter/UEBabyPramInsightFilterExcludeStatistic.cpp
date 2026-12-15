@@ -208,13 +208,13 @@ namespace UEBabyPram::InsightFilter
 			{
 				while (
 					!candidate_occurrences.empty()
-					&& match.event_view.index_range.IsContainsOrEqual(candidate_occurrences.back().index_range)
+					&& match.event_view.index_range.IsContainsOrEqual(candidate_occurrences.back().event_view.index_range)
 					)
 				{
 					candidate_occurrences.pop_back();
 				}
 
-				candidate_occurrences.push_back(match.event_view);
+				candidate_occurrences.push_back(AnalysisScratch::MatchedOccurrence{ match.event_view, match.exclude_time });
 				return;
 			}
 
@@ -223,8 +223,8 @@ namespace UEBabyPram::InsightFilter
 			{
 				auto const& nested = candidate_occurrences[index];
 				if (
-					nested.event_id == match.event_view.event_id
-					&& match.event_view.index_range.IsContainsOrEqual(nested.index_range)
+					nested.event_view.event_id == match.event_view.event_id
+					&& match.event_view.index_range.IsContainsOrEqual(nested.event_view.index_range)
 					)
 				{
 					candidate_occurrences.erase(candidate_occurrences.begin() + index);
@@ -248,10 +248,10 @@ namespace UEBabyPram::InsightFilter
 
 			if (has_same_id_ancestor)
 			{
-				candidate_occurrences.push_back(match.event_view);
+				candidate_occurrences.push_back(AnalysisScratch::MatchedOccurrence{ match.event_view, match.exclude_time });
 			}
 			else {
-				matched_occurrences.push_back(match.event_view);
+				matched_occurrences.push_back(AnalysisScratch::MatchedOccurrence{ match.event_view, match.exclude_time });
 			}
 			});
 		}
@@ -262,13 +262,12 @@ namespace UEBabyPram::InsightFilter
 		// done, so the result does not depend on the order in which the names are discovered.
 		for (auto const& occurrence : matched_occurrences)
 		{
-			DurationSec exclude_time = DurationSec::zero();
-			if (auto exclude_statistic = event_scope.GetExcludeTime(occurrence); exclude_statistic)
-			{
-				exclude_time = exclude_statistic->active_time;
-			}
-
-			RecordOccurrence(slot, occurrence.event_id.id, occurrence.time_range, exclude_time);
+			RecordOccurrence(
+				slot,
+				occurrence.event_view.event_id.id,
+				occurrence.event_view.time_range,
+				occurrence.exclude_time
+			);
 		}
 	}
 

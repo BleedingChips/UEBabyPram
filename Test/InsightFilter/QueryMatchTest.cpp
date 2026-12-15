@@ -172,13 +172,13 @@ int main()
 
 	// The one-pass walk of the whole tree reports the events in the order in which they end, and the number of
 	// stack entries which remain valid after the pop is the depth of the event.
-	std::array<ThreadCPUEventView::FindResult, 4> find_stack;
+	std::array<ThreadCPUEventView::EventStackEntry, 4> find_stack;
 	std::vector<std::size_t> for_each_ids;
 	std::vector<std::size_t> for_each_depths;
 	std::size_t for_each_count = scope.ForEachEvent(
 		std::span<EventID const>{},
 		find_stack,
-		[&](ThreadCPUEventView::EventView const& event_view, std::size_t depth)
+		[&](ThreadCPUEventView::EventView const& event_view, std::size_t depth, DurationSec)
 		{
 			for_each_ids.push_back(event_view.event_id.id);
 			for_each_depths.push_back(depth);
@@ -189,26 +189,48 @@ int main()
 	Check((for_each_ids == std::vector<std::size_t>{ 4, 2, 2, 3, 1 }), "ForEachEvent reports the events in the order in which they end");
 	Check((for_each_depths == std::vector<std::size_t>{ 3, 2, 1, 1, 0 }), "ForEachEvent reports the depth of every event");
 
+	// The exclude time variant accumulates the gaps between the direct children of the event on the stack: X is
+	// 0.1, the inner A is 0.9, the outer A is 2.0, B is 1.0 and Root is 2.0.
+	std::vector<DurationSec> for_each_exclude_times;
+	std::size_t exclude_count = scope.ForEachEvent(
+		std::span<EventID const>{},
+		find_stack,
+		[&](ThreadCPUEventView::EventView const&, std::size_t, DurationSec exclude_time)
+		{
+			for_each_exclude_times.push_back(exclude_time);
+			return true;
+		},
+		true
+	);
+	Check(exclude_count == 5, "ForEachEvent visits every event once in the exclude time mode");
+	std::vector<double> expected_exclude_times{ 0.1, 0.9, 2.0, 1.0, 2.0 };
+	bool exclude_times_ok = for_each_exclude_times.size() == expected_exclude_times.size();
+	for (std::size_t index = 0; exclude_times_ok && index < expected_exclude_times.size(); ++index)
+	{
+		exclude_times_ok = std::abs(for_each_exclude_times[index].count() - expected_exclude_times[index]) < 1.0e-9;
+	}
+	Check(exclude_times_ok, "ForEachEvent accumulates the exclude time on the stack");
+
 	EventID only_a[] = { EventID{ 2 } };
 	std::size_t only_a_count = scope.ForEachEvent(
 		only_a,
 		find_stack,
-		[](ThreadCPUEventView::EventView const&, std::size_t) { return true; }
+		[](ThreadCPUEventView::EventView const&, std::size_t, DurationSec) { return true; }
 	);
 	Check(only_a_count == 2, "ForEachEvent only visits the requested event ids");
 
 	std::size_t stopped_count = scope.ForEachEvent(
 		std::span<EventID const>{},
 		find_stack,
-		[](ThreadCPUEventView::EventView const&, std::size_t) { return false; }
+		[](ThreadCPUEventView::EventView const&, std::size_t, DurationSec) { return false; }
 	);
 	Check(stopped_count == 1, "ForEachEvent stops at the first event when the visitor returns false");
 
-	std::array<ThreadCPUEventView::FindResult, 3> too_small_stack;
+	std::array<ThreadCPUEventView::EventStackEntry, 3> too_small_stack;
 	std::size_t too_small_count = scope.ForEachEvent(
 		std::span<EventID const>{},
 		too_small_stack,
-		[](ThreadCPUEventView::EventView const&, std::size_t) { return true; }
+		[](ThreadCPUEventView::EventView const&, std::size_t, DurationSec) { return true; }
 	);
 	Check(too_small_count == 0, "ForEachEvent refuses a stack which is smaller than max_depth + 1");
 
