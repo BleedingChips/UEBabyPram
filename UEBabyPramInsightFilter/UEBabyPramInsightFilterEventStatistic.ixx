@@ -106,9 +106,9 @@ export namespace UEBabyPram::InsightFilter
 		};
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
-		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map. The map keeps
-		// it by a shared pointer, so the statistic of a name never moves once it is created. The recording tasks
-		// update a statistic under the statistics lock when they merge their local occurrence list.
+		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map. A map node
+		// never moves once it is inserted, so a pointer to the statistic stays valid while the map is alive. The
+		// recording tasks update a statistic under the statistics lock when they merge their local occurrence list.
 		struct EventStatistic
 		{
 			// One bucket of the histogram of the duration of the single occurrence.
@@ -169,12 +169,11 @@ export namespace UEBabyPram::InsightFilter
 
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
 		// merged_event_names), so the ids which carry the same name share one statistic while the trees are analyzed.
-		// A statistic is held by a shared pointer, so it is created once per name and is never moved by the map.
-		using EventStatisticMap = std::map<std::u8string_view, std::shared_ptr<EventStatistic>>;
+		using EventStatisticMap = std::map<std::u8string_view, EventStatistic>;
 		// The shared statistics of one query, keyed by the id of the event: the recording tasks merge their local
 		// lists into this map under the statistics lock, and the name of an id is resolved when the analysis is done
 		// (see ResolveEventStatistics), so the analysis does not depend on the order in which the names are discovered.
-		using EventStatisticIdMap = std::map<EventID, std::shared_ptr<EventStatistic>>;
+		using EventStatisticIdMap = std::map<EventID, EventStatistic>;
 
 		// One occurrence of the stack tree which the query system matched: the event and the query. The exclude time is
 		// read from the tree while the tree is being matched, so the recording of the occurrences does not need the

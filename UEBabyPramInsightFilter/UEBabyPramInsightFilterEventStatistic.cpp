@@ -498,13 +498,10 @@ namespace UEBabyPram::InsightFilter
 		auto found = statistics.find(id);
 		if (found == statistics.end())
 		{
-			found = statistics.emplace(
-				id,
-				std::allocate_shared<EventStatistic>(std::pmr::polymorphic_allocator<EventStatistic>{ &shared_resource }, &shared_resource)
-			).first;
+			found = statistics.try_emplace(id, &shared_resource).first;
 		}
 
-		return found->second.get();
+		return &found->second;
 	}
 
 	bool EventStatisticParser::MergeRecordingTask(std::size_t task_index, bool blocking)
@@ -740,7 +737,7 @@ namespace UEBabyPram::InsightFilter
 			statistics.reserve(statistics.size() + query_statistics.size());
 			for (auto& entry : query_statistics)
 			{
-				statistics.push_back(entry.second.get());
+				statistics.push_back(&entry.second);
 			}
 		}
 
@@ -1103,7 +1100,7 @@ namespace UEBabyPram::InsightFilter
 					merged_statistics.emplace(event_name, std::move(entry.second));
 				}
 				else {
-					MergeEventStatistic(*found->second, *entry.second);
+					MergeEventStatistic(found->second, entry.second);
 				}
 			}
 
@@ -1597,9 +1594,9 @@ namespace UEBabyPram::InsightFilter
 			std::vector<std::pair<std::u8string_view, EventStatistic const*>> statistics;
 			for (auto const& entry : event_statistics[query_index])
 			{
-				if (entry.second->count != 0)
+				if (entry.second.count != 0)
 				{
-					statistics.emplace_back(entry.first, entry.second.get());
+					statistics.emplace_back(entry.first, &entry.second);
 				}
 			}
 
@@ -1694,9 +1691,9 @@ namespace UEBabyPram::InsightFilter
 			entries.reserve(statistics.size());
 			for (auto const& entry : statistics)
 			{
-				if (entry.second->count != 0)
+				if (entry.second.count != 0)
 				{
-					entries.emplace_back(entry.first, entry.second.get());
+					entries.emplace_back(entry.first, &entry.second);
 				}
 			}
 
