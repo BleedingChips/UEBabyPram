@@ -87,7 +87,7 @@ export namespace std
 	template<>
 	struct hash<UEBabyPram::InsightParser::EventID>
 	{
-		std::size_t operator()(UEBabyPram::InsightParser::EventID key) const { return key; }
+		std::size_t operator()(UEBabyPram::InsightParser::EventID key) const { return key.id; }
 	};
 
 	template<>
@@ -99,7 +99,7 @@ export namespace std
 	template<>
 	struct hash<UEBabyPram::InsightParser::ThreadSystemID>
 	{
-		std::size_t operator()(UEBabyPram::InsightParser::ThreadSystemID key) const { return key; }
+		std::size_t operator()(UEBabyPram::InsightParser::ThreadSystemID key) const { return key.id; }
 	};
 
 	// Format a DisplayTimePoint as "[minutes]m[seconds]s", where the minutes are printed

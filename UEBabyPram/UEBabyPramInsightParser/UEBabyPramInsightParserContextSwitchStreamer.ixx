@@ -36,10 +36,10 @@ export namespace UEBabyPram::InsightParser
 		// How many context switch events one memory block holds, every block has exactly this many events.
 		static constexpr std::size_t block_event_capacity = 1024 * 16;
 
-		// How many listeners one thread may add before the streamer removes the listeners which are already gone from
-		// it: a listener is only held weakly, so the ones which the requester dropped stay in the list until they are
-		// removed, and they are removed once per this count of additions.
-		static constexpr std::size_t listener_prune_interval = 2048;
+		// How many listeners may be added before the streamer removes the pending listeners which are already gone
+		// from their queue: a listener is only held weakly, so the ones which the requester dropped stay in the queue
+		// until they are removed, and they are removed once per this count of additions.
+		static constexpr std::size_t listener_prune_interval = 1024;
 
 		struct Config
 		{
@@ -52,6 +52,9 @@ export namespace UEBabyPram::InsightParser
 			// The resource which the blocks of the streamer are allocated from, the streamer keeps no memory of its
 			// own.
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+			// The resource which the listeners and their vectors are created from. The callers create and read the
+			// listeners on the event threads, so this resource has to be thread-safe.
+			std::pmr::memory_resource* listener_resource = std::pmr::get_default_resource();
 		};
 
 		// The event of one context switch, it is the same structure as ContextSwitchEventList::ThreadList::Event.
@@ -101,6 +104,17 @@ export namespace UEBabyPram::InsightParser
 		// pointer as well.
 		struct Listener
 		{
+			// One listener which was created by AddListener() and is waiting to be attached to its thread stream. The
+			// listener is created directly into this queue, so AddListener() does not take the lock of the thread
+			// streams while it creates a listener on an event thread. The queue is processed when a block is full or
+			// by Flush(): the listener is attached to its stream when the requester still holds it, and a listener
+			// which has been dropped is removed.
+			struct Pending
+			{
+				ThreadSystemID thread_system_id;
+				std::weak_ptr<Listener> listener;
+			};
+
 			Listener(Potato::Misc::IndexSpan<DurationSec> time_range, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
 				: time_range(time_range), blocks(resource), prefix_entries(resource) {}
 
@@ -201,12 +215,8 @@ export namespace UEBabyPram::InsightParser
 			// The block which the next event is appended to, it is empty after the whole stream is completed.
 			std::shared_ptr<EventBlock> current_block;
 			// The listeners of the thread, the thread only holds them weakly, so a listener which its requester
-			// dropped goes away by itself, and the entry which is left is removed by PruneListeners().
+			// dropped goes away by itself, and the entry which is left is removed when the blocks are collected.
 			std::pmr::vector<std::weak_ptr<Listener>> listeners;
-			// How many listeners the thread has added, the expired listeners are removed from the stream every
-			// ContextSwitchStreamer::listener_prune_interval additions, so the list does not grow with the listeners
-			// which are never collected again.
-			std::size_t listener_add_count = 0;
 		};
 
 		ThreadStream& GetOrCreateStream(ThreadSystemID thread_id);
@@ -218,17 +228,22 @@ export namespace UEBabyPram::InsightParser
 		// Set the time range of the block, append it to the block list of every listener of the thread which it
 		// overlaps, and remove the listeners which the block has passed.
 		void CollectBlock(ThreadStream& stream, std::shared_ptr<EventBlock> const& block);
-		// Remove the listeners of the thread which are already gone: the stream only holds them weakly, so an entry
-		// whose listener was dropped by its requester is removed here. It is called every
-		// listener_prune_interval additions of the thread, and the walk of the blocks removes the expired entries as
-		// well.
-		static void PruneListeners(ThreadStream& stream);
+		// Process the pending listener queue: attach every listener which is still alive to its thread stream and
+		// collect the blocks which are already completed, and drop the listeners which the requester dropped. It is
+		// called when a block is full and by Flush().
+		void AttachPendingListeners();
+		// Remove the pending listeners which the requester dropped from the queue. It is called every
+		// listener_prune_interval additions of a listener.
+		void PrunePendingListeners();
 		// The time which the kept blocks of the thread cover, from the beginning of the earliest block to the end of
 		// the newest one.
 		DurationSec GetRetainedTimeSpan(ThreadStream const& stream) const;
 
 		std::pmr::vector<ThreadStream> thread_streams;
+		std::pmr::vector<Listener::Pending> pending_listeners;
 		std::pmr::memory_resource* resource;
+		std::pmr::memory_resource* listener_resource;
+		std::size_t pending_listener_add_count = 0;
 		std::size_t max_block_count = 3;
 		DurationSec min_time_span = DurationSec{ 1 };
 		// The streams are guarded by one lock, because the events are added by the thread which parses the trace while

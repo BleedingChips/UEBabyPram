@@ -356,7 +356,7 @@ namespace UEBabyPram::InsightFilter
 		// the ids are merged by name: the same name may be carried by several ids, and the trees of a name may be
 		// analyzed by several tasks, so the counts and the samples of the name are combined here. The report is ordered
 		// by the highest Exclude Time and by the name, so its order does not depend on the task which recorded it.
-		std::map<std::u8string, std::size_t> merged_indices;
+		std::unordered_map<std::u8string, std::size_t> merged_indices;
 		for (std::size_t slot = 0; slot < analysis_task_count; ++slot)
 		{
 			for (auto const& [event_id, statistic_index] : shard_indices[slot])

@@ -16,7 +16,8 @@ namespace UEBabyPram::InsightFilter
 {
 	EventDetailParser::EventDetailParser(Config config)
 		: resource(config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &resource })
+		, listener_resource(config.resource)
+		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &resource, &listener_resource })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ { std::move(config.query) }, &resource })
 		, stored_views(&resource)

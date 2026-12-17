@@ -169,11 +169,11 @@ export namespace UEBabyPram::InsightFilter
 
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
 		// merged_event_names), so the ids which carry the same name share one statistic while the trees are analyzed.
-		using EventStatisticMap = std::map<std::u8string_view, EventStatistic>;
+		using EventStatisticMap = std::unordered_map<std::u8string_view, EventStatistic>;
 		// The shared statistics of one query, keyed by the id of the event: the recording tasks merge their local
 		// lists into this map under the statistics lock, and the name of an id is resolved when the analysis is done
 		// (see ResolveEventStatistics), so the analysis does not depend on the order in which the names are discovered.
-		using EventStatisticIdMap = std::map<EventID, EventStatistic>;
+		using EventStatisticIdMap = std::unordered_map<EventID, EventStatistic>;
 
 		// One occurrence of the stack tree which the query system matched: the event and the query. The exclude time is
 		// read from the tree while the tree is being matched, so the recording of the occurrences does not need the
@@ -195,11 +195,22 @@ export namespace UEBabyPram::InsightFilter
 			ThreadSystemID system_thread_id;
 			// The whole time range of the tree, which the listener of its context switch events is created with.
 			Potato::Misc::IndexSpan<DurationSec> time_range;
+			// The listener of the tree, created by the matching task with the time range of the tree, so every
+			// occurrence of the tree carries the same listener to the recording task.
+			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
 			std::vector<Occurrence> occurrences;
 		};
 
-		// How many occurrences the local list of a recording task carries before it tries to take the statistics lock.
-		static constexpr std::size_t occurrence_merge_threshold = 500;
+		// How many occurrences the local list of a recording task carries before it tries to take the statistics lock,
+		// and the count which forces it to wait for the lock and merge the list.
+		static constexpr std::size_t occurrence_merge_threshold = 1024;
+		static constexpr std::size_t occurrence_force_merge_threshold = 2048;
+		// How many occurrences the matching task keeps in its local buffer before it hands them to the recording
+		// task, takes a new buffer from the reuse cache and continues the walk.
+		static constexpr std::size_t occurrence_stream_threshold = 8192;
+		// How many pending storages one task of the consumer stage allows: the producer waits while the queue is over
+		// this multiplier times the count of the consumer tasks.
+		static constexpr std::size_t pending_queue_multiplier = 6;
 
 		// The local list of one recording task: the occurrence storages which the task took from the queue and has not
 		// merged into the shared statistics yet.
@@ -230,12 +241,14 @@ export namespace UEBabyPram::InsightFilter
 		struct QueryMatchingContext
 		{
 			QueryMatchingContext(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: candidate_occurrences(resource), find_stack(resource), matched_occurrences(resource) {}
+				: candidate_occurrences(resource), find_stack(resource) {}
 
 			std::pmr::vector<Occurrence> candidate_occurrences;
 			std::pmr::vector<ThreadCPUEventView::EventStackEntry> find_stack;
 			// The occurrences of the tree which is being matched, which are collapsed into the storage of the tree.
-			std::pmr::vector<Occurrence> matched_occurrences;
+			// The buffer is exchanged with the occurrences vector of a recycled storage, so the walk receives a new
+			// cache without allocating when the current buffer is handed to the recording task.
+			std::vector<Occurrence> matched_occurrences;
 		};
 
 		// The matching stage is one primary task and several secondary tasks: every one of them consumes the stored
@@ -274,7 +287,8 @@ export namespace UEBabyPram::InsightFilter
 			ThreadCPUEventView event_scope,
 			EventQueryMapping const& query_mapping,
 			QueryMatchingContext& context,
-			std::pmr::vector<Occurrence>& matched_occurrences
+			std::vector<Occurrence>& matched_occurrences,
+			Potato::TMP::FunctionRef<void()> flush_matched
 		);
 		// Accumulate the occurrences of one matched stack tree into the statistics of the names of their events. The
 		// caller holds the statistics lock. The tree is only carried by the identity of its thread and by its time
@@ -289,8 +303,14 @@ export namespace UEBabyPram::InsightFilter
 		bool MatchEventStorage(
 			ThreadCPUEvent& event_storage,
 			QueryMatchingContext& walk_context,
-			OccurrenceStorage& storage
+			Potato::TMP::FunctionRef<void(OccurrenceStorage&)> emit_storage
 		);
+		// Take a recycled occurrence storage from the reuse queue, preferring the one whose occurrences vector
+		// carries the largest capacity, so the matching walk keeps a larger cache to continue counting into.
+		OccurrenceStorage TakeReusedOccurrenceStorage();
+		// Push an occurrence storage to the recording queue, waiting while the queue carries more than
+		// 6 * recording_task_count storages.
+		void PushOccurrenceStorage(OccurrenceStorage&& storage);
 
 		// Find or create the statistic of one event id in the shared statistics of its query, the caller holds the
 		// statistics lock.
@@ -365,13 +385,6 @@ export namespace UEBabyPram::InsightFilter
 		// The query system which is built from Config::queries, the ids of the events are resolved into it when they
 		// are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
-		// Whether the listener of the context switch events is shared by the stack trees of one thread: it is set when
-		// a query matches every event and carries no time condition, so one listener of the whole trace is enough.
-		bool share_context_switch_listener_by_thread = false;
-		// The listener of every thread which is shared by its stack trees, keyed by the thread id. The recording tasks
-		// share the listeners of the threads, so the map is guarded by this lock.
-		std::mutex thread_context_switch_listener_mutex;
-		std::map<ThreadID, std::shared_ptr<ContextSwitchStreamer::Listener>> thread_context_switch_listeners;
 		// The shared statistics of every query, keyed by the event id, and the mutex which guards them. The recording
 		// tasks merge their local lists into these maps under the lock, and the names are resolved into
 		// event_statistics when the analysis is done, which is the map which the report reads.
@@ -422,6 +435,7 @@ export namespace UEBabyPram::InsightFilter
 		std::vector<ThreadCPUEvent> reused_event_storage;
 
 		std::mutex event_view_mutex;
+		std::condition_variable event_view_bounded_cv;
 		// The trees which the parse thread stored and which the matching tasks have not consumed yet. The queue is a
 		// deque, because a matching task takes the trees from its front one by one in the order of the parse loop.
 		std::deque<ThreadCPUEvent> pending_event_storage;
@@ -430,6 +444,7 @@ export namespace UEBabyPram::InsightFilter
 		// and the storages which the recording tasks released so a new tree can fill them again. The queue and the
 		// reuse list are shared by all recording tasks.
 		std::mutex occurrence_mutex;
+		std::condition_variable occurrence_bounded_cv;
 		std::deque<OccurrenceStorage> pending_occurrence_storage;
 		std::deque<OccurrenceStorage> reused_occurrence_storage;
 		// The local occurrence list of every recording task, indexed by the task slot.
@@ -441,7 +456,7 @@ export namespace UEBabyPram::InsightFilter
 		// The name which the event manager stored for the id, which is published here when the event is discovered.
 		// The manager itself is only written by the parse thread, so a task reads the name of an event from this map
 		// instead of the manager. The names point into the blocks of the manager, which never move.
-		std::pmr::map<EventID, std::u8string_view> event_names;
+		std::pmr::unordered_map<EventID, std::u8string_view> event_names;
 
 		std::size_t top_count = 5;
 		// The count of the buffered occurrences which triggers a sort and a trim: top_count plus the slack, which is

@@ -13,7 +13,9 @@ namespace UEBabyPram::InsightParser
 {
 	ContextSwitchStreamer::ContextSwitchStreamer(Config config)
 		: thread_streams(config.resource)
+		, pending_listeners(config.resource)
 		, resource(config.resource)
+		, listener_resource(config.listener_resource)
 		, max_block_count(config.max_block_count)
 		, min_time_span(config.min_time_span)
 	{
@@ -28,35 +30,42 @@ namespace UEBabyPram::InsightParser
 
 		std::lock_guard lock(stream_mutex);
 
-		auto& stream = GetOrCreateStream(thread_id);
-
-		// The block which is being written is only empty after the whole stream is completed, so the block which the
-		// events which follow belong to is created here.
-		if (!stream.current_block)
+		bool is_block_full = false;
 		{
-			stream.current_block = CreateBlock();
+			auto& stream = GetOrCreateStream(thread_id);
+
+			// The block which is being written is only empty after the whole stream is completed, so the block which the
+			// events which follow belong to is created here.
+			if (!stream.current_block)
+			{
+				stream.current_block = CreateBlock();
+			}
+
+			auto& block = *stream.current_block;
+			assert(!block.IsFull());
+
+			// The first event of every check point interval records the time which the interval begins at, so a time
+			// inside the block is located by the check points instead of a scan from the first event of the block.
+			if (block.event_count % EventBlock::check_point_event_interval == 0)
+			{
+				assert(block.check_point_count < EventBlock::check_point_capacity);
+				block.check_points[block.check_point_count] = active_time.Begin();
+				block.check_point_count += 1;
+			}
+
+			block.events[block.event_count] = Event{ active_core, active_time };
+			block.event_count += 1;
+			is_block_full = block.IsFull();
 		}
 
-		auto& block = *stream.current_block;
-		assert(!block.IsFull());
-
-		// The first event of every check point interval records the time which the interval begins at, so a time
-		// inside the block is located by the check points instead of a scan from the first event of the block.
-		if (block.event_count % EventBlock::check_point_event_interval == 0)
+		// The block is completed when it is full: the pending listeners are attached first so a listener which was
+		// created before this block completed still collects it, then the block is given to the listeners and the
+		// retention policy makes the room for the events which follow. The stream reference is taken again because
+		// attaching a pending listener may add another thread stream and move the vector.
+		if (is_block_full)
 		{
-			assert(block.check_point_count < EventBlock::check_point_capacity);
-			block.check_points[block.check_point_count] = active_time.Begin();
-			block.check_point_count += 1;
-		}
-
-		block.events[block.event_count] = Event{ active_core, active_time };
-		block.event_count += 1;
-
-		// The block is completed when it is full: it is given to the listeners, and the retention policy makes the
-		// room for the events which follow.
-		if (block.IsFull())
-		{
-			CompleteBlock(stream);
+			AttachPendingListeners();
+			CompleteBlock(GetOrCreateStream(thread_id));
 		}
 	}
 
@@ -64,52 +73,78 @@ namespace UEBabyPram::InsightParser
 	{
 		std::lock_guard lock(stream_mutex);
 
-		auto listener = std::make_shared<Listener>(time_range, resource);
+		// The listener and its vectors are created from the listener resource of the config, which is the resource
+		// which the event threads use to read the listener.
+		auto listener = std::allocate_shared<Listener>(
+			std::pmr::polymorphic_allocator<Listener>{ listener_resource },
+			time_range,
+			listener_resource
+		);
 
-		auto& stream = GetOrCreateStream(thread_id);
+		// The listener is only put into the pending queue here, so AddListener() does not touch the thread stream
+		// while an event thread is writing its events. The queue is processed when a block is full or by Flush().
+		pending_listeners.push_back(Listener::Pending{ thread_id, listener });
 
-		// The blocks which are already completed are given to the new listener as well, so a listener which is
-		// created after the events which it is interested in are stored still collects them.
-		for (auto& block : stream.blocks)
+		// The pending listeners which the requester dropped are removed every listener_prune_interval additions, so
+		// the queue does not grow with the listeners which are never attached.
+		pending_listener_add_count += 1;
+		if (pending_listener_add_count % listener_prune_interval == 0)
 		{
-			if (listener->time_range.IsOverlap(block->time_range))
-			{
-				listener->blocks.push_back(block);
-			}
-		}
-
-		// The listener is held by the stream of the thread weakly, so it collects the blocks while the requester holds
-		// its pointer, and the entries of the listeners which the requester dropped are removed by the prune below and
-		// by the walk of the blocks.
-		stream.listeners.push_back(listener);
-
-		// The expired listeners are removed from the stream every listener_prune_interval additions, so the list does
-		// not grow with the listeners which are never collected again: a parser creates a listener for every event
-		// which it records, and most of them are dropped before the end of the analysis.
-		stream.listener_add_count += 1;
-		if (stream.listener_add_count % listener_prune_interval == 0)
-		{
-			PruneListeners(stream);
+			PrunePendingListeners();
 		}
 
 		return listener;
 	}
 
-	void ContextSwitchStreamer::PruneListeners(ThreadStream& stream)
+	void ContextSwitchStreamer::PrunePendingListeners()
 	{
-		stream.listeners.erase(
+		pending_listeners.erase(
 			std::remove_if(
-				stream.listeners.begin(),
-				stream.listeners.end(),
-				[](std::weak_ptr<Listener> const& listener) { return listener.expired(); }
+				pending_listeners.begin(),
+				pending_listeners.end(),
+				[](Listener::Pending const& pending) { return pending.listener.expired(); }
 			),
-			stream.listeners.end()
+			pending_listeners.end()
 		);
+	}
+
+	void ContextSwitchStreamer::AttachPendingListeners()
+	{
+		for (auto& pending : pending_listeners)
+		{
+			auto listener = pending.listener.lock();
+			if (!listener)
+			{
+				continue;
+			}
+
+			auto& stream = GetOrCreateStream(pending.thread_system_id);
+
+			// The blocks which are already completed are given to the new listener as well, so a listener which is
+			// attached after the events which it is interested in are stored still collects them.
+			for (auto& block : stream.blocks)
+			{
+				if (listener->time_range.IsOverlap(block->time_range))
+				{
+					listener->blocks.push_back(block);
+				}
+			}
+
+			// The listener is held by the stream weakly, so it collects the blocks while the requester holds its
+			// pointer and the requester drops it away from the stream when the analysis is done.
+			stream.listeners.push_back(listener);
+		}
+
+		pending_listeners.clear();
 	}
 
 	void ContextSwitchStreamer::Flush()
 	{
 		std::lock_guard lock(stream_mutex);
+
+		// Attach the listeners which are still pending before the final blocks are completed, so they collect those
+		// blocks as well.
+		AttachPendingListeners();
 
 		for (auto& stream : thread_streams)
 		{

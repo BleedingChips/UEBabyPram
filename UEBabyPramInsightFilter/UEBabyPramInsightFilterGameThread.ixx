@@ -54,6 +54,10 @@ export namespace UEBabyPram::InsightFilter
 	protected:
 
 		std::pmr::unsynchronized_pool_resource resource;
+		// The frame analysis runs on the tasks of the task context, so the memory which the tasks allocate is taken
+		// from a synchronized pool: the frame record vectors and the listener of the context switch streamer are
+		// created and read by more than one thread.
+		std::pmr::synchronized_pool_resource shared_resource;
 		// The kept frames are analyzed on tasks which run beside the parse thread, so the context they are committed to
 		// and the count of the tasks which fit into it are kept here.
 		Potato::Task::Context* task_context = nullptr;

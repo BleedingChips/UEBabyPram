@@ -116,6 +116,9 @@ export namespace UEBabyPram::InsightFilter
 	protected:
 
 		std::pmr::unsynchronized_pool_resource resource;
+		// The listeners of the context switch streamer are created with a memory resource which is safe to use from
+		// more than one thread.
+		std::pmr::synchronized_pool_resource listener_resource;
 		// The streamer of the context switch events, every saved stack tree creates a listener for its
 		// own time range, so the time which the thread spent off the CPU is available for the view and
 		// for every event of it.

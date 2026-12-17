@@ -15,7 +15,8 @@ namespace UEBabyPram::InsightFilter
 
 	GameThreadParser::GameThreadParser(Config in_config)
 		: resource(in_config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &resource })
+		, shared_resource(in_config.resource)
+		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &shared_resource, &shared_resource })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, event_records(&resource)
 		, frame_summaries(&resource)
@@ -262,7 +263,7 @@ namespace UEBabyPram::InsightFilter
 			frame_records.reserve(event_records.size());
 			for (std::size_t index = 0; index < event_records.size(); ++index)
 			{
-				frame_records.emplace_back(&resource);
+				frame_records.emplace_back(&shared_resource);
 			}
 
 			RunParallelChunks(

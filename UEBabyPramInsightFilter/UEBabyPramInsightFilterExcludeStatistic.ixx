@@ -146,7 +146,7 @@ export namespace UEBabyPram::InsightFilter
 		// so neither the statistics nor the index of their ids needs a lock. The names are resolved when the analysis
 		// is done, so every statistic is keyed by the id until then.
 		std::array<std::pmr::vector<EventStatistic>, max_analysis_task_count> shard_statistics;
-		std::array<std::map<std::size_t, std::size_t>, max_analysis_task_count> shard_indices;
+		std::array<std::unordered_map<std::size_t, std::size_t>, max_analysis_task_count> shard_indices;
 
 		// The statistics of every name, merged from the shards for the report.
 		std::pmr::vector<EventStatistic> event_statistics;
