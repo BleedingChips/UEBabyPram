@@ -55,7 +55,7 @@ namespace UEBabyPram::InsightFilter
 
 	ExcludeStatisticParser::ExcludeStatisticParser(Config in_config)
 		: resource(in_config.resource)
-		, shared_resource(in_config.resource)
+		, shared_resource(&resource)
 		, query_mapping(EventQueryMapping::Config{
 			std::vector<EventQuery>{ std::move(in_config.query) },
 			&resource
@@ -198,6 +198,23 @@ namespace UEBabyPram::InsightFilter
 			candidate_occurrences.clear();
 		};
 
+		// The matches of a non-merged element are recorded in batches instead of keeping the whole tree in
+		// matched_occurrences, so a tree which carries many occurrences does not raise the temporary memory peak.
+		constexpr std::size_t matched_record_batch_threshold = 1024;
+		auto record_matched = [&]()
+		{
+			for (auto const& occurrence : matched_occurrences)
+			{
+				RecordOccurrence(
+					slot,
+					occurrence.event_view.event_id.id,
+					occurrence.event_view.time_range,
+					occurrence.exclude_time
+				);
+			}
+			matched_occurrences.clear();
+		};
+
 		// The stack of the query walk is sized for this tree and reused for the next one.
 		scratch.find_stack.resize(event_scope.max_depth + 1);
 
@@ -252,6 +269,10 @@ namespace UEBabyPram::InsightFilter
 			}
 			else {
 				matched_occurrences.push_back(AnalysisScratch::MatchedOccurrence{ match.event_view, match.exclude_time });
+				if (matched_occurrences.size() >= matched_record_batch_threshold)
+				{
+					record_matched();
+				}
 			}
 			});
 		}
@@ -260,15 +281,7 @@ namespace UEBabyPram::InsightFilter
 
 		// Every occurrence is recorded by the id of its event: the name of the id is resolved when the analysis is
 		// done, so the result does not depend on the order in which the names are discovered.
-		for (auto const& occurrence : matched_occurrences)
-		{
-			RecordOccurrence(
-				slot,
-				occurrence.event_view.event_id.id,
-				occurrence.event_view.time_range,
-				occurrence.exclude_time
-			);
-		}
+		record_matched();
 	}
 
 	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEvent& event)

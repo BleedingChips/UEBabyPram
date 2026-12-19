@@ -8,7 +8,6 @@ import UEBabyPramInsightFilterEventDetail;
 import UEBabyPramInsightFilterEventQuery;
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
-import UEBabyPramInsightParserContextSwitchStreamer;
 import Potato;
 import std;
 
@@ -16,8 +15,7 @@ namespace UEBabyPram::InsightFilter
 {
 	EventDetailParser::EventDetailParser(Config config)
 		: resource(config.resource)
-		, listener_resource(config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &resource, &listener_resource })
+		, context_switch_event_list(ContextSwitchEventList::Config{ &resource, 3, DurationSec{ 1 }, 4 })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ { std::move(config.query) }, &resource })
 		, stored_views(&resource)
@@ -97,18 +95,18 @@ namespace UEBabyPram::InsightFilter
 
 	void EventDetailParser::ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration)
 	{
-		// The listeners only exist for the saved stack trees of the threads which the query counts, so an event of a
-		// thread which is not discovered yet, or which the query does not count, carries no time which is read: it is
-		// dropped before it enters the streamer.
+		// The context switch events are only stored for the threads which the query counts, so an event of a
+		// thread which is not discovered yet, or which the query does not count, carries no time which is read.
 		auto thread_info = GetThreadInfo(thread_id);
 		if (!thread_info || !query_mapping.IsThreadMatched(thread_info->thread_id))
 		{
 			return;
 		}
 
-		// The context switch events are streamed to the listeners of the saved stack trees, which have
-		// been created with the time range of their stack trees.
-		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
+		if (context_switch_event_list.AddContextSwitchEvent(thread_id, core_name, duration))
+		{
+			context_switch_snapshot_resolver.OnBlockSignal(context_switch_event_list, thread_id);
+		}
 	}
 
 	void EventDetailParser::OnCPUStackTree(ThreadCPUEvent& event)
@@ -162,11 +160,14 @@ namespace UEBabyPram::InsightFilter
 		auto& stored_view = stored_views.emplace_back(event_scope, &resource);
 		stored_view.duration = duration;
 
-		// The listener collects the context switch events of the time range of the stack tree, the
-		// blocks which are already completed are given to it as well, so the time which the thread
-		// spent off the CPU is available even when the context switch events of the range precede the
-		// stack tree.
-		stored_view.context_switch_listener = context_switch_streamer.AddListener(event_scope.system_thread_id, *time_range);
+		// The snapshot state is resolved when the query stream carries the complete range of the stack tree, or
+		// by the final Flush when the range becomes Lost or is still pending. The snapshot answers the sub-ranges
+		// of every event of the view.
+		auto snapshot = std::make_shared<ContextSwitchSnapshotState>();
+		snapshot->thread_system_id = event_scope.system_thread_id;
+		snapshot->time_range = *time_range;
+		context_switch_snapshot_resolver.Add(context_switch_event_list, snapshot);
+		stored_view.context_switch_snapshot = std::move(snapshot);
 
 		// The buffer is only sorted when it carries more than max_view_count plus the slack, so the sort is paid once
 		// per slack kept trees instead of once per tree: the sort keeps the longest max_view_count trees of the buffer,
@@ -198,9 +199,8 @@ namespace UEBabyPram::InsightFilter
 			);
 		}
 
-		// The block which the streamer is still writing is completed and given to the listeners, so
-		// they carry the context switch events at the end of the trace as well.
-		context_switch_streamer.Flush();
+		context_switch_event_list.Flush();
+		context_switch_snapshot_resolver.Settle(context_switch_event_list);
 	}
 
 	bool EventDetailParser::PrintToLog(Potato::Log::LogPrinter& printer)
@@ -212,7 +212,7 @@ namespace UEBabyPram::InsightFilter
 		// The context switch time of a node is the time which the thread spent out of the CPU inside it, so a trace
 		// which carries no context switch event carries no such time, and the report tells it instead of leaving the
 		// CS column out as if the thread was never switched out.
-		if (!context_switch_streamer.HasContextSwitchEvent())
+		if (!context_switch_event_list.HasContextSwitchEvent())
 		{
 			OutputNoContextSwitchEventNote(printer);
 		}
@@ -236,7 +236,7 @@ namespace UEBabyPram::InsightFilter
 			auto const& stored_view = stored_views[view_index];
 
 			// The stored tree is read as a view again, it is the source of the time ranges and of the exclude
-			// time of the events, the context switch statis of every range is asked from the listener of the
+			// time of the events, the context switch statis of every range is asked from the snapshot of the
 			// stack tree.
 			ThreadCPUEventView event_scope = stored_view.storage;
 
@@ -267,12 +267,10 @@ namespace UEBabyPram::InsightFilter
 			}
 
 			auto context_switch_provider = [&stored_view](Potato::Misc::IndexSpan<DurationSec> range) {
-				if (auto& listener = stored_view.context_switch_listener; listener)
-				{
-					auto statis = listener->GetContextSwitchStatis(range);
-					return ThreadCPUEventView::ContextSwitchStatis{ statis.removed_context_switch_time, statis.switch_count };
-				}
-				return ThreadCPUEventView::ContextSwitchStatis{ range.Size(), 0 };
+				auto statis = stored_view.context_switch_snapshot
+					? stored_view.context_switch_snapshot->GetContextSwitchStatis(range)
+					: ContextSwitchEventList::Statis{ range.Size(), 0 };
+				return ThreadCPUEventView::ContextSwitchStatis{ statis.removed_context_switch_time, statis.switch_count };
 			};
 
 			// Print one reported tree: the events are in the order of the call, and the depth of an event is

@@ -360,182 +360,362 @@ namespace UEBabyPram::InsightParser
 		return events.AddEvent(id, event_name, file, line);
 	}
 
-	void ContextSwitchEventList::AddContextSwitchEvent(ThreadSystemID thread_id, std::size_t active_core, Potato::Misc::IndexSpan<DurationSec> active_time)
+	ContextSwitchEventList::ContextSwitchEventList(Config config)
+		: resource(config.resource)
+		, max_query_block_count(config.max_query_block_count)
+		, min_query_time_span(config.min_query_time_span)
+		, max_cache_block_count(config.max_cache_block_count)
 	{
-		// The list of the thread is found with a linear search, and it is appended when an event of the
-		// thread is added for the first time.
-		auto find = std::find_if(thread_list.begin(), thread_list.end(), [thread_id](ThreadList const& list) {
-			return list.thread_system_id == thread_id;
-			});
-
-		ThreadList* list = nullptr;
-		if (find != thread_list.end())
-		{
-			list = &*find;
-		}
-		else {
-			// The append may move the storage of the list, so the appended list is taken from the vector
-			// itself instead of the iterator which was searched with.
-			list = &thread_list.emplace_back(thread_id, &resource);
-		}
-
-		list->AddEvent(ThreadList::Event{ active_core, active_time });
 	}
 
-	ContextSwitchEventList::ThreadList::ThreadList(ThreadSystemID in_thread_id, std::pmr::memory_resource* in_resource)
-		: thread_system_id(in_thread_id)
-		, blocks(in_resource)
-		, fast_check_point(in_resource)
+	ContextSwitchEventList::ThreadList::ThreadList(ThreadSystemID thread_id, std::pmr::memory_resource* in_resource)
+		: thread_system_id(thread_id)
 		, resource(in_resource)
 	{
 	}
 
-	ContextSwitchEventList::ThreadList::~ThreadList()
+	auto ContextSwitchEventList::FindThread(ThreadSystemID thread_id) const -> ThreadList*
 	{
-		// The blocks are owned by the list, the storage of a block is freed to the resource which it was
-		// allocated from.
-		for (auto block : blocks)
+		std::lock_guard lock(thread_map_mutex);
+		auto found = thread_list.find(thread_id);
+		if (found == thread_list.end())
 		{
-			block->~EventBlock();
-			resource->deallocate(block, sizeof(EventBlock), alignof(EventBlock));
-		}
-	}
-
-	std::size_t ContextSwitchEventList::ThreadList::GetEventCount() const
-	{
-		// The count is cached by the list, it is never computed from the blocks.
-		return event_count;
-	}
-
-	auto ContextSwitchEventList::ThreadList::GetEvent(std::size_t index) const -> Event const&
-	{
-		assert(index < GetEventCount());
-		return blocks[index / event_block_capacity]->events[index % event_block_capacity];
-	}
-
-	void ContextSwitchEventList::ThreadList::AddEvent(Event event)
-	{
-		// The position of the event inside its block, an aligned position means that the last block is full
-		// and a new one has to be allocated. The first event of the thread takes the position 0 as well,
-		// which is the first block.
-		std::size_t index_in_block = event_count % event_block_capacity;
-		if (index_in_block == 0)
-		{
-			// The block is only allocated when the last one is full, so the events which are already stored
-			// are never moved.
-			auto block = static_cast<EventBlock*>(resource->allocate(sizeof(EventBlock), alignof(EventBlock)));
-			std::construct_at(block);
-			blocks.push_back(block);
-
-			// The fast check point of the block is the time of its first event, and it is recorded when the
-			// block is created, so the coarse search skips the blocks which are entirely before the target
-			// point. The check point is the boundary which the block starts at, so the first block has none,
-			// it is the block which the search starts with.
-			if (event_count != 0)
-			{
-				fast_check_point.emplace_back(event.active_time_range.Begin());
-			}
+			return nullptr;
 		}
 
-		auto& block = *blocks.back();
-		block.events[index_in_block] = event;
-		event_count += 1;
+		return found->second.get();
 	}
 
-	std::size_t ContextSwitchEventList::ThreadList::FastLocateFirstEventIndex(DurationSec target_point) const
+	auto ContextSwitchEventList::GetOrCreateThread(ThreadSystemID thread_id) -> ThreadList&
 	{
-		// Every check point is the boundary which a block starts at, so the count of the check points which
-		// the target point has reached is the index of the block which the search has to start with.
-		std::size_t start_index = 0;
-		for (; start_index < fast_check_point.size(); ++start_index)
+		std::lock_guard lock(thread_map_mutex);
+		auto found = thread_list.find(thread_id);
+		if (found == thread_list.end())
 		{
-			if (fast_check_point[start_index] > target_point)
-				break;
+			found = thread_list.emplace(
+				thread_id,
+				std::make_unique<ThreadList>(thread_id, &resource)
+			).first;
 		}
-		return start_index * event_block_capacity;
+
+		return *found->second;
 	}
-	std::size_t ContextSwitchEventList::ThreadList::LocateFirstEventIndex(DurationSec target_point, std::size_t index_offset) const
+
+	void ContextSwitchEventList::WriteBlocksToQuery(ThreadList& list, std::deque<EventBlockPtr>& blocks)
 	{
-		auto event_count = GetEventCount();
-		for (; index_offset < event_count; ++index_offset)
+		while (!blocks.empty())
 		{
-			if (GetEvent(index_offset).active_time_range.End() > target_point)
+			list.query_blocks.push_back(std::move(blocks.front()));
+			blocks.pop_front();
+		}
+
+		while (list.query_blocks.size() > max_query_block_count)
+		{
+			auto const retained_span = list.query_blocks.back()->time_range.End()
+				- list.query_blocks.front()->time_range.Begin();
+			if (retained_span <= min_query_time_span)
 			{
 				break;
 			}
+
+			auto dropped = std::move(list.query_blocks.front());
+			list.query_blocks.pop_front();
+			list.latest_dropped_end = std::max(list.latest_dropped_end, dropped->time_range.End());
+			list.has_dropped_blocks = true;
 		}
-		return index_offset;
 	}
 
-	auto ContextSwitchEventList::ThreadList::GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const ->Statis
+	bool ContextSwitchEventList::AddContextSwitchEvent(ThreadSystemID thread_id, std::size_t active_core, Potato::Misc::IndexSpan<DurationSec> active_time)
 	{
-		auto event_count = GetEventCount();
-		auto fast_start = FastLocateFirstEventIndex(time_range.Begin());
-		auto start = LocateFirstEventIndex(time_range.Begin(), fast_start);
-		
-		if (start >= event_count)
-		{
-			return Statis{
-				time_range.Size(),
-				0
-			};
-		}
-		
-		auto end = LocateFirstEventIndex(time_range.End(), start);
+		context_switch_event_count.fetch_add(1, std::memory_order_relaxed);
 
-		if (end >= event_count)
+		ThreadList& list = GetOrCreateThread(thread_id);
+		list.has_event = true;
+
+		if (!list.input_block)
 		{
-			end = event_count - 1;
+			list.input_block = std::allocate_shared<EventBlock>(
+				std::pmr::polymorphic_allocator<EventBlock>{ &resource }
+			);
 		}
 
-		std::size_t active_count = 0;
-		DurationSec active_time = DurationSec::zero();
-
-		DurationSec overlapping_time = DurationSec::zero();
-
-		auto start_time = GetEvent(start).active_time_range.Begin();
-		auto end_time_range = GetEvent(end).active_time_range;
-
-		if(start_time < time_range.Begin())
-			overlapping_time += time_range.Begin() - start_time;
-
-		if (time_range.End() < end_time_range.Begin())
+		auto& block = *list.input_block;
+		block.events[block.event_count] = Event{ active_core, active_time };
+		if (block.event_count == 0)
 		{
-			active_count -= 1;
-			overlapping_time += end_time_range.Size();
+			block.time_range = active_time;
 		}
 		else {
-			overlapping_time += end_time_range.End() - time_range.End();
+			block.time_range = Potato::Misc::IndexSpan<DurationSec>{
+				block.time_range.Begin(),
+				std::max(block.time_range.End(), active_time.End())
+			};
 		}
+		block.event_count += 1;
 
-		auto total_duration = DurationSec::zero();
-
-		for (auto i : Potato::Misc::IndexSpan<>(start, end + 1))
+		// The input block is full: try to write it together with the blocks which wait in the cache. When
+		// the query stream is busy the block is kept in the cache instead of blocking the event thread.
+		if (block.event_count >= event_block_capacity)
 		{
-			total_duration += GetEvent(i).active_time_range.Size();
+			block.serial = list.next_serial++;
+			EventBlockPtr completed = std::move(list.input_block);
+			list.cache_blocks.push_back(std::move(completed));
+
+			if (list.query_mutex.try_lock())
+			{
+				WriteBlocksToQuery(list, list.cache_blocks);
+				list.query_mutex.unlock();
+				return true;
+			}
+
+			return false;
 		}
 
-		total_duration -= overlapping_time;
+		if (!list.cache_blocks.empty())
+		{
+			// A completed block is waiting in the cache. Try to move the cache to the query stream on every
+			// event, and wait for the query stream lock once the cache is at its limit.
+			if (list.cache_blocks.size() >= max_cache_block_count)
+			{
+				std::lock_guard lock(list.query_mutex);
+				WriteBlocksToQuery(list, list.cache_blocks);
+				return true;
+			}
 
-		assert(total_duration.count() >= 0.0);
+			if (list.query_mutex.try_lock())
+			{
+				WriteBlocksToQuery(list, list.cache_blocks);
+				list.query_mutex.unlock();
+				return true;
+			}
+		}
 
-		return Statis{
-			total_duration,
-			active_count
-		};
-
+		return false;
 	}
 
-	auto ContextSwitchEventList::GetContextSwitchStatis(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const ->Statis
+	void ContextSwitchEventList::FinishInputBlock(ThreadList& list)
 	{
-		auto find = std::find_if(thread_list.begin(), thread_list.end(), [thread_id](ThreadList const& list) {
-			return list.thread_system_id == thread_id;
-			});
-		if (find != thread_list.end())
+		if (list.input_block && list.input_block->event_count > 0)
 		{
-			return find->GetContextSwitchStatis(time_range);
+			list.input_block->serial = list.next_serial++;
+			list.cache_blocks.push_back(std::move(list.input_block));
 		}
-		return {time_range.Size(), 0};
+		list.input_block.reset();
+	}
+
+	void ContextSwitchEventList::Flush()
+	{
+		std::lock_guard map_lock(thread_map_mutex);
+		for (auto& [thread_id, list] : thread_list)
+		{
+			FinishInputBlock(*list);
+			std::lock_guard query_lock(list->query_mutex);
+			if (!list->cache_blocks.empty())
+			{
+				WriteBlocksToQuery(*list, list->cache_blocks);
+			}
+			list->flushed = true;
+		}
+	}
+
+	void ContextSwitchEventList::AccumulateRangeStatis(
+		EventBlock const& block,
+		Potato::Misc::IndexSpan<DurationSec> time_range,
+		DurationSec& active_time,
+		std::size_t& switch_count
+	)
+	{
+		auto const begin_ite = std::lower_bound(
+			block.events.begin(),
+			block.events.begin() + static_cast<std::ptrdiff_t>(block.event_count),
+			time_range.Begin(),
+			[](Event const& event, DurationSec begin) {
+				return event.active_time_range.End() < begin;
+			}
+		);
+		auto const end_ite = std::upper_bound(
+			begin_ite,
+			block.events.begin() + static_cast<std::ptrdiff_t>(block.event_count),
+			time_range.End(),
+			[](DurationSec end, Event const& event) {
+				return end < event.active_time_range.Begin();
+			}
+		);
+
+		for (auto ite = begin_ite; ite != end_ite; ++ite)
+		{
+			auto const begin = std::max(ite->active_time_range.Begin(), time_range.Begin());
+			auto const end = std::min(ite->active_time_range.End(), time_range.End());
+			if (begin < end)
+			{
+				active_time += end - begin;
+			}
+			switch_count += 1;
+		}
+	}
+
+	auto ContextSwitchEventList::GetContextSwitchStatis(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const -> Statis
+	{
+		ThreadList* list = FindThread(thread_id);
+		if (list == nullptr)
+		{
+			return Statis{ time_range.Size(), 0 };
+		}
+
+		std::lock_guard lock(list->query_mutex);
+		DurationSec active_time = DurationSec::zero();
+		std::size_t switch_count = 0;
+		for (auto const& block : list->query_blocks)
+		{
+			if (block->time_range.End() < time_range.Begin() || block->time_range.Begin() > time_range.End())
+			{
+				continue;
+			}
+			AccumulateRangeStatis(*block, time_range, active_time, switch_count);
+		}
+
+		if (switch_count == 0)
+		{
+			return Statis{ time_range.Size(), 0 };
+		}
+
+		return Statis{ active_time, switch_count };
+	}
+
+	auto ContextSwitchEventList::QueryContextSwitchStatus(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const -> QueryStatus
+	{
+		ThreadList* list = FindThread(thread_id);
+		if (list == nullptr)
+		{
+			return QueryStatus::Pending;
+		}
+
+		std::lock_guard lock(list->query_mutex);
+		if (list->has_dropped_blocks && time_range.Begin() < list->latest_dropped_end)
+		{
+			return QueryStatus::Lost;
+		}
+
+		if (list->flushed)
+		{
+			return QueryStatus::Normal;
+		}
+
+		if (list->query_blocks.empty())
+		{
+			return QueryStatus::Pending;
+		}
+
+		if (time_range.End() > list->query_blocks.back()->time_range.End())
+		{
+			return QueryStatus::Pending;
+		}
+
+		return QueryStatus::Normal;
+	}
+
+	auto ContextSwitchEventList::CreateSnapshot(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const -> Snapshot
+	{
+		Snapshot snapshot(&resource);
+		ThreadList* list = FindThread(thread_id);
+		if (list == nullptr)
+		{
+			return snapshot;
+		}
+
+		std::lock_guard lock(list->query_mutex);
+
+		std::size_t event_count = 0;
+		auto count_block = [&](EventBlock const& block, std::size_t count)
+		{
+			if (count != 0 && !(block.time_range.End() < time_range.Begin() || block.time_range.Begin() > time_range.End()))
+			{
+				event_count += count;
+			}
+		};
+		for (auto const& block : list->query_blocks)
+		{
+			count_block(*block, block->event_count);
+		}
+		for (auto const& block : list->cache_blocks)
+		{
+			count_block(*block, block->event_count);
+		}
+		if (list->input_block)
+		{
+			count_block(*list->input_block, list->input_block->event_count);
+		}
+
+		snapshot.prefix_entries.reserve(event_count);
+		DurationSec covered_time = DurationSec::zero();
+		auto append_block = [&](EventBlock const& block, std::size_t count)
+		{
+			if (count == 0 || block.time_range.End() < time_range.Begin() || block.time_range.Begin() > time_range.End())
+			{
+				return;
+			}
+
+			for (std::size_t index = 0; index < count; ++index)
+			{
+				auto const& event = block.events[index];
+				snapshot.prefix_entries.push_back(Snapshot::PrefixEntry{ event.active_time_range, covered_time });
+				covered_time += event.active_time_range.Size();
+			}
+		};
+		for (auto const& block : list->query_blocks)
+		{
+			append_block(*block, block->event_count);
+		}
+		for (auto const& block : list->cache_blocks)
+		{
+			append_block(*block, block->event_count);
+		}
+		if (list->input_block)
+		{
+			append_block(*list->input_block, list->input_block->event_count);
+		}
+
+		return snapshot;
+	}
+
+	auto ContextSwitchEventList::Snapshot::GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const -> Statis
+	{
+		auto const begin_ite = std::lower_bound(
+			prefix_entries.begin(),
+			prefix_entries.end(),
+			time_range.Begin(),
+			[](PrefixEntry const& entry, DurationSec begin) {
+				return entry.event_time_range.End() < begin;
+			}
+		);
+		auto const end_ite = std::upper_bound(
+			begin_ite,
+			prefix_entries.end(),
+			time_range.End(),
+			[](DurationSec end, PrefixEntry const& entry) {
+				return end < entry.event_time_range.Begin();
+			}
+		);
+
+		if (begin_ite == end_ite)
+		{
+			return Statis{ time_range.Size(), 0 };
+		}
+
+		auto const& first = *begin_ite;
+		auto const& last = *(end_ite - 1);
+
+		DurationSec active_time = last.covered_time + last.event_time_range.Size() - first.covered_time;
+		if (first.event_time_range.Begin() < time_range.Begin())
+		{
+			active_time -= time_range.Begin() - first.event_time_range.Begin();
+		}
+		if (last.event_time_range.End() > time_range.End())
+		{
+			active_time -= last.event_time_range.End() - time_range.End();
+		}
+
+		return Statis{ active_time, static_cast<std::size_t>(end_ite - begin_ite) };
 	}
 
 	auto ThreadCPUEventView::FindFirstEventID(std::span<EventID const> event_ids, Potato::Misc::IndexSpan<> index_range) const -> FindResult
@@ -1282,58 +1462,79 @@ namespace UEBabyPram::InsightParser
 	}
 
 	GameFrameRecoder::GameFrameRecoder(Config config)
-		: frame_blocks(config.resource)
-		, fast_check_point(config.resource)
-		, resource(config.resource)
+		: resource(config.resource)
+		, max_query_block_count(config.max_query_block_count)
+		, min_query_time_span(config.min_query_time_span)
+		, max_cache_block_count(config.max_cache_block_count)
 	{
 	}
 
-	GameFrameRecoder::~GameFrameRecoder()
+	auto GameFrameRecoder::GetFrameTimeRange(std::size_t index) const -> std::optional<FrameReference>
 	{
-		// The blocks are owned by the recorder, the storage of a block is freed to the resource which it was
-		// allocated from.
-		for (auto block : frame_blocks)
+		std::lock_guard lock(query_mutex);
+		for (auto const& block : query_blocks)
 		{
-			block->~FrameBlock();
-			resource->deallocate(block, sizeof(FrameBlock), alignof(FrameBlock));
+			if (index < block->first_frame_index || index >= block->first_frame_index + block->frame_count)
+			{
+				continue;
+			}
+			return FrameReference{ index, block->frames[index - block->first_frame_index] };
+		}
+		return std::nullopt;
+	}
+
+	void GameFrameRecoder::WriteBlocksToQuery(std::deque<FrameBlockPtr>& blocks)
+	{
+		while (!blocks.empty())
+		{
+			query_blocks.push_back(std::move(blocks.front()));
+			blocks.pop_front();
+		}
+
+		while (query_blocks.size() > max_query_block_count)
+		{
+			auto const retained_span = query_blocks.back()->time_range.End()
+				- query_blocks.front()->time_range.Begin();
+			if (retained_span <= min_query_time_span)
+			{
+				break;
+			}
+
+			auto dropped = std::move(query_blocks.front());
+			query_blocks.pop_front();
+			latest_dropped_end = std::max(latest_dropped_end, dropped->time_range.End());
+			has_dropped_blocks = true;
 		}
 	}
 
-	auto GameFrameRecoder::GetFrameTimeRange(std::size_t index) const -> Potato::Misc::IndexSpan<DurationSec> const&
+	bool GameFrameRecoder::AddFrameTimeRange(Potato::Misc::IndexSpan<DurationSec> time_range)
 	{
-		assert(index < frame_count);
-		return frame_blocks[index / frame_block_capacity]->frames[index % frame_block_capacity];
-	}
+		std::size_t const frame_index = frame_count.fetch_add(1, std::memory_order_relaxed);
 
-	void GameFrameRecoder::AddFrameTimeRange(Potato::Misc::IndexSpan<DurationSec> time_range)
-	{
-		// The position of the frame inside its block, an aligned position means that the last block is full
-		// and a new one has to be allocated. The first frame takes the position 0 as well, which is the first
-		// block.
-		std::size_t index_in_block = frame_count % frame_block_capacity;
+		if (!input_block)
+		{
+			input_block = std::allocate_shared<FrameBlock>(
+				std::pmr::polymorphic_allocator<FrameBlock>{ &resource }
+			);
+		}
+
+		auto& block = *input_block;
+		std::size_t const index_in_block = block.frame_count;
 		if (index_in_block == 0)
 		{
-			// The block is only allocated when the last one is full, so the frames which are already stored
-			// are never moved.
-			auto block = static_cast<FrameBlock*>(resource->allocate(sizeof(FrameBlock), alignof(FrameBlock)));
-			std::construct_at(block);
-			block->check_point_count = 0;
-			frame_blocks.push_back(block);
-
-			// The fast check point of the block is the time of its first frame, and it is recorded when the
-			// block is created, so the coarse search skips the blocks which are entirely before the target
-			// point. The first block has none, it is the block which the search starts with.
-			if (frame_count != 0)
-			{
-				fast_check_point.emplace_back(time_range.Begin());
-			}
+			block.first_frame_index = frame_index;
+			block.time_range = time_range;
 		}
-
-		frame_blocks.back()->frames[index_in_block] = time_range;
+		else {
+			block.time_range = Potato::Misc::IndexSpan<DurationSec>{
+				block.time_range.Begin(),
+				std::max(block.time_range.End(), time_range.End())
+			};
+		}
+		block.frames[index_in_block] = time_range;
 
 		// The first frame of every check point interval records the time which the interval begins at, so a time
 		// inside the block is located by the check points instead of a scan from the first frame of the block.
-		auto& block = *frame_blocks.back();
 		if (index_in_block % FrameBlock::check_point_frame_interval == 0)
 		{
 			assert(block.check_point_count < FrameBlock::check_point_capacity);
@@ -1341,7 +1542,87 @@ namespace UEBabyPram::InsightParser
 			block.check_point_count += 1;
 		}
 
-		frame_count += 1;
+		block.frame_count = index_in_block + 1;
+		if (block.frame_count >= frame_block_capacity)
+		{
+			block.serial = next_serial++;
+			FrameBlockPtr completed = std::move(input_block);
+			cache_blocks.push_back(std::move(completed));
+
+			if (query_mutex.try_lock())
+			{
+				WriteBlocksToQuery(cache_blocks);
+				query_mutex.unlock();
+				return true;
+			}
+			return false;
+		}
+
+		if (!cache_blocks.empty())
+		{
+			if (cache_blocks.size() >= max_cache_block_count)
+			{
+				std::lock_guard lock(query_mutex);
+				WriteBlocksToQuery(cache_blocks);
+				return true;
+			}
+
+			if (query_mutex.try_lock())
+			{
+				WriteBlocksToQuery(cache_blocks);
+				query_mutex.unlock();
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	void GameFrameRecoder::FinishInputBlock()
+	{
+		if (input_block && input_block->frame_count > 0)
+		{
+			input_block->serial = next_serial++;
+			cache_blocks.push_back(std::move(input_block));
+		}
+		input_block.reset();
+	}
+
+	void GameFrameRecoder::Flush()
+	{
+		FinishInputBlock();
+		std::lock_guard lock(query_mutex);
+		if (!cache_blocks.empty())
+		{
+			WriteBlocksToQuery(cache_blocks);
+		}
+		flushed = true;
+	}
+
+	auto GameFrameRecoder::LocateFrameLocked(DurationSec time_point) const -> std::optional<FrameReference>
+	{
+		for (auto const& block : query_blocks)
+		{
+			if (block->time_range.End() <= time_point)
+			{
+				continue;
+			}
+
+			std::size_t index = block->LocateFirstFrameIndex(time_point);
+			for (; index < block->frame_count; ++index)
+			{
+				auto const& frame = block->frames[index];
+				if (frame.End() > time_point)
+				{
+					if (time_point < frame.Begin())
+					{
+						return std::nullopt;
+					}
+					return FrameReference{ block->first_frame_index + index, frame };
+				}
+			}
+		}
+		return std::nullopt;
 	}
 
 	auto GameFrameRecoder::FrameBlock::LocateFirstFrameIndex(DurationSec point) const -> std::size_t
@@ -1368,104 +1649,54 @@ namespace UEBabyPram::InsightParser
 		return begin == 0 ? 0 : (begin - 1) * check_point_frame_interval;
 	}
 
-	std::size_t GameFrameRecoder::FastLocateFirstFrameIndex(DurationSec time_point) const
+	auto GameFrameRecoder::QueryFrameStatus(DurationSec time_point) const -> QueryStatus
 	{
-		// Every block check point is the boundary which a block starts at, so the count of the check points which
-		// the target point has reached is the index of the block which the search has to start with.
-		std::size_t block_index = 0;
-		for (; block_index < fast_check_point.size(); ++block_index)
+		std::lock_guard lock(query_mutex);
+		if (has_dropped_blocks && time_point < latest_dropped_end)
 		{
-			if (fast_check_point[block_index] > time_point)
-				break;
+			return QueryStatus::Lost;
 		}
 
-		if (block_index >= frame_blocks.size())
+		if (flushed)
 		{
-			return block_index * frame_block_capacity;
+			return QueryStatus::Normal;
 		}
 
-		// The check points of the block skip the intervals of the block which are entirely before the point as well.
-		return block_index * frame_block_capacity + frame_blocks[block_index]->LocateFirstFrameIndex(time_point);
+		if (query_blocks.empty())
+		{
+			return QueryStatus::Pending;
+		}
+
+		if (time_point >= query_blocks.back()->time_range.End())
+		{
+			return QueryStatus::Pending;
+		}
+
+		return QueryStatus::Normal;
 	}
 
-	std::size_t GameFrameRecoder::LocateFirstFrameEndIndex(DurationSec time_point, std::size_t index_offset) const
+	auto GameFrameRecoder::QueryFrame(DurationSec time_point, std::optional<FrameReference>& frame) const -> QueryStatus
 	{
-		for (; index_offset < frame_count; ++index_offset)
-		{
-			if (GetFrameTimeRange(index_offset).End() > time_point)
-			{
-				break;
-			}
-		}
-		return index_offset;
-	}
+		std::lock_guard lock(query_mutex);
+		frame.reset();
 
-	std::size_t GameFrameRecoder::LocateFirstFrameBeginIndex(DurationSec time_point, std::size_t index_offset) const
-	{
-		for (; index_offset < frame_count; ++index_offset)
+		if (has_dropped_blocks && time_point < latest_dropped_end)
 		{
-			if (GetFrameTimeRange(index_offset).Begin() >= time_point)
-			{
-				break;
-			}
-		}
-		return index_offset;
-	}
-
-	auto GameFrameRecoder::GetTotalTimeRange() const -> std::optional<Potato::Misc::IndexSpan<DurationSec>>
-	{
-		if (frame_count == 0)
-		{
-			return std::nullopt;
+			return QueryStatus::Lost;
 		}
 
-		// The frames are recorded in the analysis order, so the total range is from the begin of the first
-		// frame to the end of the last one.
-		return Potato::Misc::IndexSpan<DurationSec>{
-			GetFrameTimeRange(0).Begin(),
-			GetFrameTimeRange(frame_count - 1).End()
-		};
-	}
-
-	std::size_t GameFrameRecoder::LocateFirstFrameIndex(DurationSec time_point) const
-	{
-		return LocateFirstFrameEndIndex(time_point, FastLocateFirstFrameIndex(time_point));
-	}
-
-	auto GameFrameRecoder::GetFrameIndexRange(Potato::Misc::IndexSpan<DurationSec> time_range) const -> Potato::Misc::IndexSpan<>
-	{
-		if (frame_count == 0)
+		if (query_blocks.empty())
 		{
-			return {0, 0};
+			return flushed ? QueryStatus::Normal : QueryStatus::Pending;
 		}
 
-		// The range is on the right of the last frame, or on the left of the first frame.
-		if (time_range.Begin() >= GetFrameTimeRange(frame_count - 1).End())
+		if (time_point >= query_blocks.back()->time_range.End())
 		{
-			return {0, 0};
-		}
-		if (time_range.End() <= GetFrameTimeRange(0).Begin())
-		{
-			return {0, 0};
+			return flushed ? QueryStatus::Normal : QueryStatus::Pending;
 		}
 
-		// The first frame which the range covers is the first frame whose end is after the begin of the range.
-		std::size_t start = LocateFirstFrameIndex(time_range.Begin());
-		if (start >= frame_count)
-		{
-			return {0, 0};
-		}
-
-		// The first frame which begins at or after the end of the range is the first frame which the range
-		// does not cover, so the frames between the start and it are the frames which the range covers.
-		std::size_t end_offset = std::max(start, FastLocateFirstFrameIndex(time_range.End()));
-		std::size_t end = LocateFirstFrameBeginIndex(time_range.End(), end_offset);
-		if (end <= start)
-		{
-			return {0, 0};
-		}
-
-		return {start, end};
+		frame = LocateFrameLocked(time_point);
+		return QueryStatus::Normal;
 	}
 
 	bool GameFrameRecoder::OnCPUStackTree(ThreadCPUEventView event_scope)
@@ -1483,7 +1714,6 @@ namespace UEBabyPram::InsightParser
 			return false;
 		}
 
-		AddFrameTimeRange(*time_range);
-		return true;
+		return AddFrameTimeRange(*time_range);
 	}
 }

@@ -118,7 +118,9 @@ export namespace UEBabyPram::InsightFilter
 		// Build the mean, the median and the standard deviation of one statistic, and the order of the report.
 		void BuildStatistic(EventStatistic& statistic);
 
-		std::pmr::unsynchronized_pool_resource resource;
+		// The parse thread and the async tasks share the upstream resource through the synchronized shared_resource,
+		// so every allocation path is serialized.
+		std::pmr::synchronized_pool_resource resource;
 		// The analysis runs on tasks beside the parse thread, so the memory which a task allocates is taken from a
 		// synchronized pool of its own: the statistics of the slots and their samples.
 		std::pmr::synchronized_pool_resource shared_resource;

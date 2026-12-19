@@ -1,6 +1,9 @@
 module;
 
 #include <cassert>
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#endif
 #include <re2/re2.h>
 
 export module UEBabyPramInsightFilterParser;
@@ -12,12 +15,114 @@ import std;
 export namespace UEBabyPram::InsightFilter
 {
 	using namespace UEBabyPram::InsightParser;
+
+	inline void CpuPause()
+	{
+#if defined(_MSC_VER)
+		_mm_pause();
+#else
+		std::this_thread::yield();
+#endif
+	}
 	
 	struct Parser : public InsightParser::ParserInterface
 	{
 		virtual ~Parser() = default;
 		virtual bool PrintToLog(Potato::Log::LogPrinter& printer) { return false; }
 		virtual void OnTaskContext(Potato::Task::Context& context) {}
+	};
+
+	// The deferred context switch snapshot of one saved stack tree or one frame. The snapshot is captured when
+	// QueryContextSwitchStatus reports that its range is Normal; a Lost range or a range which is still pending
+	// when the trace ends is settled from the final query stream after Flush.
+	struct ContextSwitchSnapshotState
+	{
+		ThreadSystemID thread_system_id;
+		Potato::Misc::IndexSpan<DurationSec> time_range;
+		ContextSwitchEventSnapshot snapshot;
+		ContextSwitchEventList::QueryStatus status = ContextSwitchEventList::QueryStatus::Pending;
+		bool captured = false;
+
+		ContextSwitchEventList::Statis GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> range) const
+		{
+			if (!captured)
+			{
+				return ContextSwitchEventList::Statis{ range.Size(), 0 };
+			}
+			return snapshot.GetContextSwitchStatis(range);
+		}
+	};
+
+	struct ContextSwitchSnapshotResolver
+	{
+		void Add(
+			ContextSwitchEventList const& list,
+			std::shared_ptr<ContextSwitchSnapshotState> state
+		)
+		{
+			state->status = list.QueryContextSwitchStatus(state->thread_system_id, state->time_range);
+			if (state->status == ContextSwitchEventList::QueryStatus::Normal)
+			{
+				state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
+				state->captured = true;
+				return;
+			}
+
+			pending.push_back(state);
+		}
+
+		void OnBlockSignal(
+			ContextSwitchEventList const& list,
+			ThreadSystemID thread_system_id
+		)
+		{
+			std::vector<std::weak_ptr<ContextSwitchSnapshotState>> remaining;
+			remaining.reserve(pending.size());
+			for (auto const& weak_state : pending)
+			{
+				auto state = weak_state.lock();
+				if (!state || state->captured)
+				{
+					continue;
+				}
+				if (state->thread_system_id != thread_system_id)
+				{
+					remaining.push_back(state);
+					continue;
+				}
+
+				state->status = list.QueryContextSwitchStatus(state->thread_system_id, state->time_range);
+				if (state->status == ContextSwitchEventList::QueryStatus::Normal)
+				{
+					state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
+					state->captured = true;
+					continue;
+				}
+
+				// A Lost range waits for the final Flush as well, so it is kept in the pending list without
+				// computing an incomplete statistic on every block signal.
+				remaining.push_back(state);
+			}
+			pending.swap(remaining);
+		}
+
+		void Settle(ContextSwitchEventList const& list)
+		{
+			for (auto const& weak_state : pending)
+			{
+				auto state = weak_state.lock();
+				if (!state || state->captured)
+				{
+					continue;
+				}
+
+				state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
+				state->captured = true;
+			}
+			pending.clear();
+		}
+
+		std::vector<std::weak_ptr<ContextSwitchSnapshotState>> pending;
 	};
 
 	// The limit of a buffered top-N list: the count which is reported plus a slack of half of that count capped at
@@ -99,6 +204,9 @@ export namespace UEBabyPram::InsightFilter
 		std::mutex queue_mutex;
 		std::deque<ThreadCPUEvent> pending;
 		std::deque<ThreadCPUEvent> reused;
+		// The pending count is on its own cache line: the parse thread spins on it while the queue is full and
+		// the analyzing tasks spin on it while the queue is empty.
+		alignas(64) std::atomic<std::size_t> pending_count{ 0 };
 
 		std::atomic_bool stop{ true };
 		std::atomic<std::size_t> running_task_count{ 0 };
@@ -387,6 +495,7 @@ export namespace UEBabyPram::InsightFilter
 
 		storage = std::move(pending.front());
 		pending.pop_front();
+		pending_count.store(pending.size(), std::memory_order_release);
 		return true;
 	}
 
@@ -400,6 +509,16 @@ export namespace UEBabyPram::InsightFilter
 	{
 		// The tree is moved into the queue, and the reference which the ParserThreadTimeLine keeps is given a recycled
 		// empty tree, so the timeline still has a storage to fill for the next tree without copying the events.
+		std::size_t const pending_limit = 6 * task_count;
+		while (
+			pending_count.load(std::memory_order_acquire) >= pending_limit
+			&& !stop.load(std::memory_order_acquire)
+			&& running_task_count.load(std::memory_order_acquire) != 0
+			)
+		{
+			CpuPause();
+		}
+
 		ThreadCPUEvent replacement;
 		{
 			std::lock_guard lock(queue_mutex);
@@ -410,6 +529,7 @@ export namespace UEBabyPram::InsightFilter
 			}
 
 			pending.push_back(std::move(event));
+			pending_count.store(pending.size(), std::memory_order_release);
 		}
 
 		event = std::move(replacement);
@@ -425,7 +545,23 @@ export namespace UEBabyPram::InsightFilter
 			ThreadCPUEvent storage;
 			if (!Take(storage))
 			{
-				break;
+				// The consumer spins for a bounded time before it yields the worker, so a tree which the parse
+				// thread is about to publish does not wait for a full task reschedule.
+				std::size_t spin_count = 0;
+				while (
+					pending_count.load(std::memory_order_acquire) == 0
+					&& spin_count < 65536
+					&& !stop.load(std::memory_order_acquire)
+					)
+				{
+					CpuPause();
+					spin_count += 1;
+				}
+
+				if (!Take(storage))
+				{
+					break;
+				}
 			}
 
 			analyzer(ThreadCPUEventView(storage), slot);
@@ -447,7 +583,9 @@ export namespace UEBabyPram::InsightFilter
 			param.trigger_time.reset();
 		}
 		else {
-			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::milliseconds{ 1 };
+			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::microseconds{
+				is_primary ? 1 : 10
+			};
 		}
 
 		if (!context.Commit(self, param))
@@ -465,6 +603,10 @@ export namespace UEBabyPram::InsightFilter
 
 		stop = false;
 		running_task_count = task_count;
+		{
+			std::lock_guard lock(queue_mutex);
+			pending_count.store(pending.size(), std::memory_order_release);
+		}
 
 		task_nodes.clear();
 		task_nodes.reserve(task_count);

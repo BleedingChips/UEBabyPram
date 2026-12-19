@@ -142,14 +142,20 @@ export namespace UEBabyPram::InsightParser
 
 	struct ContextSwitchEventList
 	{
+		static constexpr std::size_t event_block_capacity = 1024 * 16;
 
 		struct Config
 		{
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+			// How many completed blocks one thread keeps in the query stream. When the query stream carries
+			// more blocks than this and covers more than min_query_time_span, the earliest block is dropped.
+			std::size_t max_query_block_count = 3;
+			DurationSec min_query_time_span = DurationSec{ 1 };
+			// How many completed blocks may wait in the cache stream before a writer waits for the query
+			// stream lock and writes them.
+			std::size_t max_cache_block_count = 4;
 		};
 
-		void AddContextSwitchEvent(ThreadSystemID thread_id, std::size_t active_core, Potato::Misc::IndexSpan<DurationSec> active_time);
-		
 		struct Statis
 		{
 			// The time of the range with the context switch time removed, i.e. the time which the
@@ -158,75 +164,110 @@ export namespace UEBabyPram::InsightParser
 			std::size_t switch_count = 0;
 		};
 
+		enum class QueryStatus
+		{
+			// The range is complete and the blocks which carry it are still in the query stream.
+			Normal,
+			// The range ends after the completed blocks which the query stream carries; more events can
+			// still arrive for it.
+			Pending,
+			// Blocks which overlap the range have been dropped, so the streaming query can not be answered
+			// completely any more. The final Flush settles the remaining queries.
+			Lost,
+		};
+
+		struct Event
+		{
+			std::size_t active_core = std::numeric_limits<std::size_t>::max();
+			Potato::Misc::IndexSpan<DurationSec> active_time_range;
+		};
+
+		struct EventBlock
+		{
+			std::array<Event, event_block_capacity> events;
+			std::size_t event_count = 0;
+			std::uint64_t serial = 0;
+			Potato::Misc::IndexSpan<DurationSec> time_range;
+		};
+
+		using EventBlockPtr = std::shared_ptr<EventBlock const>;
+
+		struct Snapshot
+		{
+			struct PrefixEntry
+			{
+				Potato::Misc::IndexSpan<DurationSec> event_time_range;
+				DurationSec covered_time = DurationSec::zero();
+			};
+
+			explicit Snapshot(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: prefix_entries(resource) {}
+
+			Statis GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const;
+
+			std::pmr::vector<PrefixEntry> prefix_entries;
+		};
+
+		ContextSwitchEventList(Config config = {});
+		ContextSwitchEventList(ContextSwitchEventList const&) = delete;
+		ContextSwitchEventList& operator=(ContextSwitchEventList const&) = delete;
+
+		// Store one context switch event. True is returned only when completed blocks were actually written
+		// to the query stream, which is the signal for the pending range queries of the thread.
+		bool AddContextSwitchEvent(ThreadSystemID thread_id, std::size_t active_core, Potato::Misc::IndexSpan<DurationSec> active_time);
+
+		// Complete the input and cache streams of every thread and move them into the query streams.
+		void Flush();
+
+		bool HasContextSwitchEvent() const { return context_switch_event_count.load(std::memory_order_relaxed) != 0; }
+
 		Statis GetContextSwitchStatis(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const;
 
-		ContextSwitchEventList(Config config = {}) : resource(config.resource), thread_list(&resource) {}
+		QueryStatus QueryContextSwitchStatus(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const;
+
+		// Copy the retained query blocks which overlap the range into a snapshot which can answer sub-ranges
+		// after the query stream dropped the blocks.
+		Snapshot CreateSnapshot(ThreadSystemID thread_id, Potato::Misc::IndexSpan<DurationSec> time_range) const;
 
 	protected:
 
-		std::pmr::unsynchronized_pool_resource resource;
-
 		struct ThreadList
 		{
-			// How many events one block of the events holds.
-			static constexpr std::size_t event_block_capacity = 1024 * 4;
-
-			struct Event
-			{
-				std::size_t active_core = std::numeric_limits<std::size_t>::max();
-				Potato::Misc::IndexSpan<DurationSec> active_time_range;
-			};
-
-			// One block of the events, the events of the block are filled from its beginning, so the block
-			// does not have to keep its own count, the count of the thread tells how many events of the last
-			// block are used.
-			struct EventBlock
-			{
-				std::array<Event, event_block_capacity> events;
-			};
-
 			ThreadList(ThreadSystemID thread_id, std::pmr::memory_resource* resource);
-			ThreadList(ThreadList const& list) = delete;
-			ThreadList(ThreadList&& list) = default;
-			~ThreadList();
-
-			// The count of the events of the thread, it is cached by the list itself so it never has to be
-			// computed from the blocks, and the event at the index of it.
-			std::size_t GetEventCount() const;
-			Event const& GetEvent(std::size_t index) const;
-			// Append one event, the block of the events is only allocated when the last one is full, and the
-			// fast check point of the block is recorded with the block itself.
-			void AddEvent(Event event);
 
 			ThreadSystemID thread_system_id;
-			// How many events of the thread are stored, it is the position where the next event is added to
-			// as well, the events of a block are filled one by one from its beginning.
-			std::size_t event_count = 0;
-			// The blocks of the events, the last one is the block which the next event is added to.
-			std::pmr::vector<EventBlock*> blocks;
-			// The boundary which every block of the events starts at, which is the time of the first event of
-			// the block, so the coarse search of the events skips the blocks which are entirely before the
-			// target point. The first block has no boundary, so the count of the entries is the count of the
-			// blocks minus one, and the entry of a block is added when the block is created.
-			std::pmr::vector<DurationSec> fast_check_point;
-			std::size_t FastLocateFirstEventIndex(DurationSec target_point) const;
-			std::size_t LocateFirstEventIndex(DurationSec target_point, std::size_t index_offset) const;
-			Statis GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> time_range) const;
-			// The resource which the blocks of the events are allocated from and freed to.
 			std::pmr::memory_resource* resource;
+			std::mutex query_mutex;
+			// The blocks which the pending queries of the consumers read. Only the recent blocks are kept,
+			// so the memory of the context switch events of one thread stays bounded.
+			std::deque<EventBlockPtr> query_blocks;
+			// The completed input blocks which could not enter the query stream because its lock was held.
+			std::deque<EventBlockPtr> cache_blocks;
+			// The block which is currently being filled by the parse thread.
+			std::shared_ptr<EventBlock> input_block;
+			std::uint64_t next_serial = 1;
+			DurationSec latest_dropped_end = DurationSec::zero();
+			bool has_dropped_blocks = false;
+			bool flushed = false;
+			bool has_event = false;
 		};
 
-		// The events of the context switch of every thread are kept in the blocks of
-		// ThreadList::event_block_capacity events: a block is only allocated when the last one is full, so
-		// an event which is added never moves the events which are already stored, and the memory of the
-		// events which are not added yet is not taken at all. The fast check points of the thread are kept
-		// with the same granularity, one boundary per block, so the block is both the storage unit and the
-		// search step of the events.
-		// Every thread keeps its own list, the list is found with a linear search by the thread id, and a
-		// thread which is not in the list yet is appended when one of its events is added for the first
-		// time.
-		std::pmr::vector<ThreadList> thread_list;
+		ThreadList* FindThread(ThreadSystemID thread_id) const;
+		ThreadList& GetOrCreateThread(ThreadSystemID thread_id);
+		void WriteBlocksToQuery(ThreadList& list, std::deque<EventBlockPtr>& blocks);
+		void FinishInputBlock(ThreadList& list);
+		static void AccumulateRangeStatis(EventBlock const& block, Potato::Misc::IndexSpan<DurationSec> time_range, DurationSec& active_time, std::size_t& switch_count);
+
+		mutable std::pmr::synchronized_pool_resource resource;
+		std::size_t max_query_block_count = 3;
+		DurationSec min_query_time_span = DurationSec{ 1 };
+		std::size_t max_cache_block_count = 4;
+		mutable std::mutex thread_map_mutex;
+		mutable std::unordered_map<ThreadSystemID, std::unique_ptr<ThreadList>> thread_list;
+		std::atomic<std::size_t> context_switch_event_count{ 0 };
 	};
+
+	using ContextSwitchEventSnapshot = ContextSwitchEventList::Snapshot;
 
 	struct SubEventSpecManager
 	{
@@ -651,17 +692,39 @@ export namespace UEBabyPram::InsightParser
 		static constexpr std::string_view game_thread_name = "GameThread";
 
 		// How many frames one block of the frames holds.
-		static constexpr std::size_t frame_block_capacity = 4096;
+		static constexpr std::size_t frame_block_capacity = 128;
 
 		struct Config
 		{
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+			// How many completed frame blocks the query stream keeps. When the query stream carries more blocks
+			// than this and covers more than min_query_time_span, the earliest block is dropped.
+			std::size_t max_query_block_count = 64;
+			DurationSec min_query_time_span = DurationSec{ 1 };
+			// How many completed blocks may wait in the cache stream before a writer waits for the query stream lock.
+			std::size_t max_cache_block_count = 4;
+		};
+
+		enum class QueryStatus
+		{
+			// The frame which carries the time point is available, or the time point is before the first frame or
+			// after the last completed frame and the trace is flushed.
+			Normal,
+			// The frame which may carry the time point has not been completed yet.
+			Pending,
+			// Blocks which overlap the time point have been dropped, so the query stream can not answer it.
+			Lost,
+		};
+
+		struct FrameReference
+		{
+			std::size_t frame_index = 0;
+			Potato::Misc::IndexSpan<DurationSec> time_range;
 		};
 
 		GameFrameRecoder(Config config = {});
 		GameFrameRecoder(GameFrameRecoder const&) = delete;
-		GameFrameRecoder(GameFrameRecoder&&) = default;
-		~GameFrameRecoder();
+		GameFrameRecoder& operator=(GameFrameRecoder const&) = delete;
 
 		// Record the id of the event when its name is one of the watched events, true is only returned when the name
 		// is watched, so the caller knows that the id is kept. The same id is only kept once.
@@ -688,25 +751,25 @@ export namespace UEBabyPram::InsightParser
 		ThreadSystemID GetGameThreadSystemID() const { return game_thread_system_id; }
 
 		// Record the time range of the frame when the stack tree is the one of the game thread and it begins with one
-		// of the watched events, the range of a frame is the whole range of its stack tree. True is returned when the
-		// range is recorded.
+		// of the watched events, the range of a frame is the whole range of its stack tree. True is returned only
+		// when completed frame blocks were actually written to the query stream, which is the query signal.
 		bool OnCPUStackTree(ThreadCPUEventView event_scope);
 
-		// The count of the frames which are recorded.
-		std::size_t GetFrameCount() const { return frame_count; }
-		// The time range of the recorded frame at the index, in the order in which the frames are analyzed.
-		Potato::Misc::IndexSpan<DurationSec> const& GetFrameTimeRange(std::size_t index) const;
+		// Complete the input and cache streams and move them into the query stream.
+		void Flush();
 
-		// The whole time range which the recorded frames cover, which is the range from the begin of the first frame
-		// to the end of the last frame. Nullopt is returned when no frame is recorded.
-		std::optional<Potato::Misc::IndexSpan<DurationSec>> GetTotalTimeRange() const;
-		// The index of the first frame whose end is greater than the time point, i.e. the frame which contains the
-		// point or the first frame after it. The count of the frames is returned when there is no such frame.
-		std::size_t LocateFirstFrameIndex(DurationSec time_point) const;
-		// The index span (the end is exclusive) of the frames which the time range covers, a frame is covered when
-		// its range intersects the time range. {0, 0} is returned when the time range is on the left or on the right
-		// of the frames, or when no frame intersects it.
-		Potato::Misc::IndexSpan<> GetFrameIndexRange(Potato::Misc::IndexSpan<DurationSec> time_range) const;
+		// How many frames have been recorded in the whole trace.
+		std::size_t GetFrameCount() const { return frame_count.load(std::memory_order_relaxed); }
+
+		// Whether a frame which carries the point is available, is still pending, or has been dropped.
+		QueryStatus QueryFrameStatus(DurationSec time_point) const;
+		// Query the frame which carries the point. A normal query with no frame is the point before the first frame
+		// or after the last frame of the flushed trace.
+		QueryStatus QueryFrame(DurationSec time_point, std::optional<FrameReference>& frame) const;
+
+		// The time range of the recorded frame at the index, in the order in which the frames are analyzed.
+		// This is kept for the callers which read a retained frame directly.
+		std::optional<FrameReference> GetFrameTimeRange(std::size_t index) const;
 
 	protected:
 
@@ -716,7 +779,7 @@ export namespace UEBabyPram::InsightParser
 		{
 			// How many frames one time check point of the block covers: the time of the first frame of every
 			// interval is recorded, so the frames which end before a time are skipped without scanning them.
-			static constexpr std::size_t check_point_frame_interval = 256;
+			static constexpr std::size_t check_point_frame_interval = 16;
 
 			// How many time check points one block carries, the last interval may cover fewer frames than the
 			// interval, so the count is rounded up.
@@ -730,6 +793,12 @@ export namespace UEBabyPram::InsightParser
 			std::array<DurationSec, check_point_capacity> check_points;
 			// How many check points are valid, the block carries one as soon as its first frame is written.
 			std::size_t check_point_count = 0;
+			// How many frames of the block are used.
+			std::size_t frame_count = 0;
+			// The global index of the first frame of the block.
+			std::size_t first_frame_index = 0;
+			std::uint64_t serial = 0;
+			Potato::Misc::IndexSpan<DurationSec> time_range;
 
 			// The index of the first frame of the block which can carry the point: the frames before it end before
 			// the point, so a scan for the point starts here instead of at the first frame of the block. 0 is
@@ -737,18 +806,14 @@ export namespace UEBabyPram::InsightParser
 			std::size_t LocateFirstFrameIndex(DurationSec point) const;
 		};
 
-		// Append one frame, the block of the frames is only allocated when the last one is full, so the frames
-		// which are already stored are never moved.
-		void AddFrameTimeRange(Potato::Misc::IndexSpan<DurationSec> time_range);
+		using FrameBlockPtr = std::shared_ptr<FrameBlock const>;
 
-		// The index of the first frame which the coarse search has to start with: the block which starts at or
-		// before the target point, and the interval of that block which starts at or before it, so the blocks and
-		// the intervals which are entirely before the point are skipped.
-		std::size_t FastLocateFirstFrameIndex(DurationSec time_point) const;
-		// The first frame whose end is greater than the time point, it starts to scan at the index offset.
-		std::size_t LocateFirstFrameEndIndex(DurationSec time_point, std::size_t index_offset) const;
-		// The first frame whose begin is not before the time point, it starts to scan at the index offset.
-		std::size_t LocateFirstFrameBeginIndex(DurationSec time_point, std::size_t index_offset) const;
+		// Append one frame, the block of the frames is only allocated when the last one is full, so the frames
+		// which are already stored are never moved. True is returned when blocks were written to the query stream.
+		bool AddFrameTimeRange(Potato::Misc::IndexSpan<DurationSec> time_range);
+		void WriteBlocksToQuery(std::deque<FrameBlockPtr>& blocks);
+		void FinishInputBlock();
+		std::optional<FrameReference> LocateFrameLocked(DurationSec time_point) const;
 
 		// The ids of the watched events and the ids of the watched thread, an id which is not recorded is invalid.
 		std::vector<EventID> tick_event_ids;
@@ -756,18 +821,22 @@ export namespace UEBabyPram::InsightParser
 		ThreadID game_thread_id;
 		ThreadSystemID game_thread_system_id;
 
-		// How many frames of the thread are stored, it is the position where the next frame is added to as well,
-		// the frames of a block are filled one by one from its beginning.
-		std::size_t frame_count = 0;
-		// The blocks of the frames, the last one is the block which the next frame is added to.
-		std::pmr::vector<FrameBlock*> frame_blocks;
-		// The boundary which every block of the frames starts at, which is the time of the first frame of the block,
-		// so the coarse search skips the blocks which are entirely before the target point. The first block has no
-		// boundary, so the count of the entries is the count of the blocks minus one, and the entry of a block is
-		// added when the block is created.
-		std::pmr::vector<DurationSec> fast_check_point;
-		// The resource which the blocks of the frames are allocated from and freed to.
-		std::pmr::memory_resource* resource;
+		// How many frames have been recorded in the whole trace.
+		std::atomic<std::size_t> frame_count{ 0 };
+		// The query stream of the frames, the cache stream of the completed blocks which wait for it, and the block
+		// which the parse thread is currently filling.
+		mutable std::pmr::synchronized_pool_resource resource;
+		mutable std::mutex query_mutex;
+		std::deque<FrameBlockPtr> query_blocks;
+		std::deque<FrameBlockPtr> cache_blocks;
+		std::shared_ptr<FrameBlock> input_block;
+		std::uint64_t next_serial = 1;
+		DurationSec latest_dropped_end = DurationSec::zero();
+		bool has_dropped_blocks = false;
+		bool flushed = false;
+		std::size_t max_query_block_count = 64;
+		DurationSec min_query_time_span = DurationSec{ 1 };
+		std::size_t max_cache_block_count = 4;
 	};
 
 	struct ParserInterface;

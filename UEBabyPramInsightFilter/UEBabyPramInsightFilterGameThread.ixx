@@ -4,7 +4,6 @@ export module UEBabyPramInsightFilterGameThread;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
-import UEBabyPramInsightParserContextSwitchStreamer;
 import Potato;
 import std;
 
@@ -53,18 +52,19 @@ export namespace UEBabyPram::InsightFilter
 	
 	protected:
 
-		std::pmr::unsynchronized_pool_resource resource;
+		// The parse thread and the async tasks share the upstream resource through the synchronized shared_resource,
+		// so every allocation path is serialized.
+		std::pmr::synchronized_pool_resource resource;
 		// The frame analysis runs on the tasks of the task context, so the memory which the tasks allocate is taken
-		// from a synchronized pool: the frame record vectors and the listener of the context switch streamer are
-		// created and read by more than one thread.
+		// from a synchronized pool: the frame record vectors are created and read by more than one thread.
 		std::pmr::synchronized_pool_resource shared_resource;
 		// The kept frames are analyzed on tasks which run beside the parse thread, so the context they are committed to
 		// and the count of the tasks which fit into it are kept here.
 		Potato::Task::Context* task_context = nullptr;
 		std::size_t analysis_task_count = 1;
-		// The streamer of the context switch events, the blocks of the events are streamed to the listener which every
-		// recorded frame creates for its own time range.
-		ContextSwitchStreamer context_switch_streamer;
+		// The streamed context switch events, every recorded frame creates a snapshot for its own time range.
+		ContextSwitchEventList context_switch_event_list;
+		ContextSwitchSnapshotResolver context_switch_snapshot_resolver;
 		EventSpecManager events_manager;
 
 		struct FrameRecord
@@ -78,9 +78,9 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t frame_index = 0;
 			DurationSec duration = DurationSec::zero();
 			Potato::Misc::IndexSpan<DurationSec> time_range;
-			// The listener which collects the context switch blocks of the frame, it is created with the time range of the
-			// frame, so the frame reads the time which the game thread spent out of the CPU inside the frame.
-			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
+			// The snapshot of the context switch events of the frame, so the frame reads the time which the game
+			// thread spent out of the CPU inside the frame.
+			std::shared_ptr<ContextSwitchSnapshotState> context_switch_snapshot;
 			// The events of the copied stack tree and the identity of its thread, the analysis of the frame converts it
 			// back into a view of the whole tree (see ThreadCPUEvent).
 			ThreadCPUEvent storage;
@@ -93,7 +93,7 @@ export namespace UEBabyPram::InsightFilter
 		{
 			Potato::Misc::IndexSpan<DurationSec> time_range;
 			DurationSec duration = DurationSec::zero();
-			std::shared_ptr<ContextSwitchStreamer::Listener> context_switch_listener;
+			std::shared_ptr<ContextSwitchSnapshotState> context_switch_snapshot;
 		};
 
 		// Write the frames of the default mode into the CSV file of Config::csv_path, the file is created or emptied.

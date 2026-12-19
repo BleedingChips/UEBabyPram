@@ -8,7 +8,6 @@ import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightFilterEventFilter;
 import UEBabyPramInsightFilterEventQuery;
 import UEBabyPramInsightParser;
-import UEBabyPramInsightParserContextSwitchStreamer;
 import Potato;
 import std;
 
@@ -97,9 +96,9 @@ namespace UEBabyPram::InsightFilter
 
 	EventStatisticParser::EventStatisticParser(Config in_config)
 		: resource(in_config.resource)
-		, shared_resource(in_config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &shared_resource, &shared_resource })
-		, game_frame_recoder(GameFrameRecoder::Config{ &resource })
+		, shared_resource(&resource)
+		, context_switch_event_list(ContextSwitchEventList::Config{ &shared_resource, 3, DurationSec{ 1 }, 4 })
+		, game_frame_recoder(GameFrameRecoder::Config{ &shared_resource, 64, DurationSec{ 1 }, 4 })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ std::move(in_config.queries), &resource })
 		, merged_event_names(&resource)
@@ -269,9 +268,12 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		// The streamer is fed by this thread while the recording task creates the listeners of the trees which it
-		// counts, so the streamer guards its own streams.
-		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
+		// The list writes completed blocks into its query stream and returns a signal, which resolves the pending
+		// top occurrence queries of this thread against the new blocks.
+		if (context_switch_event_list.AddContextSwitchEvent(thread_id, core_name, duration))
+		{
+			ProcessPendingContextSwitchQueries(thread_id);
+		}
 	}
 
 	void EventStatisticParser::OnCPUStackTree(ThreadCPUEvent& event)
@@ -281,7 +283,10 @@ namespace UEBabyPram::InsightFilter
 		// the occurrences are their only reader.
 		if (detailed)
 		{
-			game_frame_recoder.OnCPUStackTree(event_scope);
+			if (game_frame_recoder.OnCPUStackTree(event_scope))
+			{
+				has_new_frame_query_blocks.store(true, std::memory_order_release);
+			}
 		}
 
 		// The quick test of the analysis: a tree of a thread which no query counts, or in a time range which no query
@@ -310,16 +315,18 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The parse thread does not run too far ahead of the matching tasks: the pending trees are bounded to
-		// 6 * matching task count, and the thread waits while the queue is full. When the matching tasks are gone
-		// the tree is still queued, because the end of the analysis drains the queue.
+		// 6 * matching task count, and the thread spins with a CPU pause while the queue is full. When the matching
+		// tasks are gone the tree is still queued, because the end of the analysis drains the queue.
 		std::size_t const max_pending_event_count = pending_queue_multiplier * matching_task_count;
+		while (pending_event_count.load(std::memory_order_acquire) >= max_pending_event_count
+			&& running_matching_task_count.load(std::memory_order_acquire) != 0)
 		{
-			std::unique_lock lock(event_view_mutex);
-			event_view_bounded_cv.wait(lock, [&]() {
-				return pending_event_storage.size() < max_pending_event_count
-					|| running_matching_task_count.load() == 0;
-			});
+			CpuPause();
+		}
+		{
+			std::lock_guard lock(event_view_mutex);
 			pending_event_storage.push_back(std::move(event));
+			pending_event_count.store(pending_event_storage.size(), std::memory_order_release);
 		}
 
 		event = std::move(replacement);
@@ -417,7 +424,6 @@ namespace UEBabyPram::InsightFilter
 			return false;
 		}
 
-		std::shared_ptr<ContextSwitchStreamer::Listener> listener;
 		bool has_occurrence = false;
 
 		auto flush_occurrences = [&]()
@@ -434,17 +440,9 @@ namespace UEBabyPram::InsightFilter
 			storage.occurrences.clear();
 			storage.occurrences.swap(walk_context.matched_occurrences);
 
-			// The listener is created once per tree by the matching thread, with the time range of the tree, and
-			// every chunk of the tree carries it to the recording stage.
-			if (top_count != 0 && !listener)
-			{
-				listener = context_switch_streamer.AddListener(event_scope.system_thread_id, *time_range);
-			}
-
 			storage.thread_id = event_scope.thread_id;
 			storage.system_thread_id = event_scope.system_thread_id;
 			storage.time_range = *time_range;
-			storage.context_switch_listener = listener;
 			has_occurrence = true;
 			emit_storage(storage);
 		};
@@ -488,20 +486,27 @@ namespace UEBabyPram::InsightFilter
 	void EventStatisticParser::PushOccurrenceStorage(OccurrenceStorage&& storage)
 	{
 		std::size_t const max_pending_count = pending_queue_multiplier * recording_task_count;
-		std::unique_lock lock(occurrence_mutex);
-		occurrence_bounded_cv.wait(lock, [&]() {
-			return pending_occurrence_storage.size() < max_pending_count
-				|| running_recording_task_count.load() == 0;
-		});
-		pending_occurrence_storage.push_back(std::move(storage));
+		for (;;)
+		{
+			while (pending_occurrence_count.load(std::memory_order_acquire) >= max_pending_count
+				&& running_recording_task_count.load(std::memory_order_acquire) != 0)
+			{
+				CpuPause();
+			}
+
+			std::lock_guard lock(occurrence_mutex);
+			if (pending_occurrence_storage.size() < max_pending_count
+				|| running_recording_task_count.load(std::memory_order_acquire) == 0)
+			{
+				pending_occurrence_storage.push_back(std::move(storage));
+				pending_occurrence_count.store(pending_occurrence_storage.size(), std::memory_order_release);
+				return;
+			}
+		}
 	}
 
 	void EventStatisticParser::RecordOccurrencesLocked(OccurrenceStorage& storage)
 	{
-		// The listener of the tree was created by the matching task with the time range of the tree, and every event of
-		// the tree carries the same listener to the recording task.
-		std::shared_ptr<ContextSwitchStreamer::Listener> const& context_switch_listener = storage.context_switch_listener;
-
 		for (auto const& occurrence : storage.occurrences)
 		{
 			EventStatistic* statistic = GetEventStatisticLocked(occurrence.query_index, occurrence.event_view.event_id);
@@ -510,7 +515,7 @@ namespace UEBabyPram::InsightFilter
 				continue;
 			}
 
-			RecordEventOccurrence(storage.thread_id, occurrence.event_view, occurrence.exclude_time, *statistic, context_switch_listener);
+			RecordEventOccurrence(storage.thread_id, storage.system_thread_id, occurrence.event_view, occurrence.exclude_time, *statistic);
 		}
 	}
 
@@ -587,11 +592,16 @@ namespace UEBabyPram::InsightFilter
 		target.total_exclude_time += source.total_exclude_time;
 
 		target.durations.insert(target.durations.end(), source.durations.begin(), source.durations.end());
-		target.occurrence_time_ranges.insert(
-			target.occurrence_time_ranges.end(),
-			source.occurrence_time_ranges.begin(),
-			source.occurrence_time_ranges.end()
-		);
+		for (auto const& [frame_index, frame_accumulator] : source.frame_accumulators)
+		{
+			auto [found, inserted] = target.frame_accumulators.try_emplace(frame_index, frame_accumulator);
+			if (!inserted)
+			{
+				found->second.count += frame_accumulator.count;
+				found->second.total_duration += frame_accumulator.total_duration;
+				found->second.frame_time_range = frame_accumulator.frame_time_range;
+			}
+		}
 
 		for (auto const& occurrence : source.top_occurrences)
 		{
@@ -605,15 +615,15 @@ namespace UEBabyPram::InsightFilter
 
 		source.top_occurrences.clear();
 		source.durations.clear();
-		source.occurrence_time_ranges.clear();
+		source.frame_accumulators.clear();
 	}
 
 	void EventStatisticParser::RecordEventOccurrence(
 		ThreadID thread_id,
+		ThreadSystemID system_thread_id,
 		ThreadCPUEventView::EventView event_view,
 		DurationSec exclude_time,
-		EventStatistic& statistic,
-		std::shared_ptr<ContextSwitchStreamer::Listener> const& context_switch_listener
+		EventStatistic& statistic
 	)
 	{
 		DurationSec duration = event_view.time_range.Size();
@@ -628,7 +638,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			// The durations and the time ranges are only collected for the detailed statistics.
 			statistic.durations.push_back(duration);
-			statistic.occurrence_time_ranges.push_back(event_view.time_range);
+			RecordFrameOccurrenceLocked(statistic, event_view.time_range);
 		}
 
 		if (top_count == 0)
@@ -650,14 +660,205 @@ namespace UEBabyPram::InsightFilter
 		occurrence.exclude_time = exclude_time;
 		occurrence.thread_id = thread_id;
 
-		// The listener of the stack tree which the occurrence is in is the source of its context switch time.
-		occurrence.context_switch_listener = context_switch_listener;
+		// The context switch statistic is resolved by a streaming query against the bounded query stream of the
+		// system thread, so the occurrence does not hold the context switch blocks itself.
+		occurrence.context_switch_query = CreateContextSwitchQuery(system_thread_id, event_view.time_range);
 
 		// The sort keeps the longest top_count occurrences, and the shortest of the kept ones is what the occurrences
 		// which follow are compared with.
 		if (statistic.top_occurrences.size() > top_occurrence_buffer_limit)
 		{
 			statistic.min_top_occurrence_duration = TrimTopOccurrences(statistic.top_occurrences, top_count);
+		}
+	}
+
+	void EventStatisticParser::RecordFrameOccurrenceLocked(EventStatistic& statistic, Potato::Misc::IndexSpan<DurationSec> time_range)
+	{
+		std::optional<GameFrameRecoder::FrameReference> frame;
+		auto status = game_frame_recoder.QueryFrame(time_range.Begin(), frame);
+		if (status == GameFrameRecoder::QueryStatus::Normal)
+		{
+			if (frame)
+			{
+				auto [found, inserted] = statistic.frame_accumulators.try_emplace(frame->frame_index);
+				auto& accumulator = found->second;
+				accumulator.count += 1;
+				accumulator.total_duration += time_range.Size();
+				accumulator.frame_time_range = frame->time_range;
+			}
+			return;
+		}
+
+		if (status == GameFrameRecoder::QueryStatus::Pending)
+		{
+			pending_frame_queries.push_back(PendingFrameQuery{
+				time_range,
+				time_range.Size(),
+				&statistic
+			});
+			has_pending_frame_queries.store(true, std::memory_order_release);
+		}
+	}
+
+	void EventStatisticParser::ProcessPendingFrameQueries(bool final)
+	{
+		if (!has_pending_frame_queries.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
+		std::lock_guard lock(statistics_mutex);
+		if (pending_frame_queries.empty())
+		{
+			has_pending_frame_queries.store(false, std::memory_order_release);
+			return;
+		}
+		if (!final && !has_new_frame_query_blocks.exchange(false, std::memory_order_acq_rel))
+		{
+			return;
+		}
+
+		std::vector<PendingFrameQuery> remaining;
+		remaining.reserve(pending_frame_queries.size());
+		for (auto const& query : pending_frame_queries)
+		{
+			std::optional<GameFrameRecoder::FrameReference> frame;
+			auto status = game_frame_recoder.QueryFrame(query.occurrence_time_range.Begin(), frame);
+			if (status == GameFrameRecoder::QueryStatus::Normal)
+			{
+				if (frame)
+				{
+					auto [found, inserted] = query.statistic->frame_accumulators.try_emplace(frame->frame_index);
+					auto& accumulator = found->second;
+					accumulator.count += 1;
+					accumulator.total_duration += query.duration;
+					accumulator.frame_time_range = frame->time_range;
+				}
+				continue;
+			}
+
+			if (status == GameFrameRecoder::QueryStatus::Pending && !final)
+			{
+				remaining.push_back(query);
+			}
+		}
+
+		pending_frame_queries.swap(remaining);
+		has_pending_frame_queries.store(!pending_frame_queries.empty(), std::memory_order_release);
+	}
+
+	auto EventStatisticParser::CreateContextSwitchQuery(
+		ThreadSystemID system_thread_id,
+		Potato::Misc::IndexSpan<DurationSec> time_range
+	) -> std::shared_ptr<ContextSwitchQuery>
+	{
+		auto query = std::allocate_shared<ContextSwitchQuery>(
+			std::pmr::polymorphic_allocator<ContextSwitchQuery>{ &shared_resource }
+		);
+		query->thread_system_id = system_thread_id;
+		query->time_range = time_range;
+
+		query->status = context_switch_event_list.QueryContextSwitchStatus(system_thread_id, time_range);
+		if (query->status == ContextSwitchEventList::QueryStatus::Normal)
+		{
+			query->statis = context_switch_event_list.GetContextSwitchStatis(system_thread_id, time_range);
+			query->finalized = true;
+			return query;
+		}
+
+		if (query->status == ContextSwitchEventList::QueryStatus::Pending)
+		{
+			// The query waits for the blocks of its thread in the bucket of that thread. A context switch
+			// block completion of another thread does not touch this bucket.
+			PendingContextSwitchBucket* bucket = nullptr;
+			{
+				std::lock_guard lock(context_switch_bucket_mutex);
+				auto& slot = context_switch_buckets[system_thread_id];
+				if (!slot)
+				{
+					slot = std::make_unique<PendingContextSwitchBucket>();
+				}
+				bucket = slot.get();
+			}
+
+			std::lock_guard bucket_lock(bucket->mutex);
+			bucket->queries.push_back(query);
+		}
+
+		return query;
+	}
+
+	void EventStatisticParser::ProcessPendingContextSwitchQueries(ThreadSystemID system_thread_id)
+	{
+		PendingContextSwitchBucket* bucket = nullptr;
+		{
+			std::lock_guard lock(context_switch_bucket_mutex);
+			auto found = context_switch_buckets.find(system_thread_id);
+			if (found == context_switch_buckets.end())
+			{
+				return;
+			}
+			bucket = found->second.get();
+		}
+
+		std::vector<std::weak_ptr<ContextSwitchQuery>> remaining;
+		{
+			std::lock_guard bucket_lock(bucket->mutex);
+			remaining.reserve(bucket->queries.size());
+			for (auto const& weak_query : bucket->queries)
+			{
+				auto query = weak_query.lock();
+				if (!query || query->finalized)
+				{
+					continue;
+				}
+
+				query->status = context_switch_event_list.QueryContextSwitchStatus(system_thread_id, query->time_range);
+				if (query->status == ContextSwitchEventList::QueryStatus::Normal)
+				{
+					query->statis = context_switch_event_list.GetContextSwitchStatis(system_thread_id, query->time_range);
+					query->finalized = true;
+					continue;
+				}
+
+				if (query->status == ContextSwitchEventList::QueryStatus::Lost)
+				{
+					// The blocks which overlap the range have been dropped. The final Flush settles the query.
+					continue;
+				}
+
+				remaining.push_back(query);
+			}
+			bucket->queries.swap(remaining);
+		}
+	}
+
+	void EventStatisticParser::SettlePendingContextSwitchQueries()
+	{
+		for (auto& statistics : event_statistics)
+		{
+			for (auto& [name, statistic] : statistics)
+			{
+				for (auto& occurrence : statistic.top_occurrences)
+				{
+					if (!occurrence.context_switch_query || occurrence.context_switch_query->finalized)
+					{
+						continue;
+					}
+
+					occurrence.context_switch_query->statis = context_switch_event_list.GetContextSwitchStatis(
+						occurrence.context_switch_query->thread_system_id,
+						occurrence.context_switch_query->time_range
+					);
+					occurrence.context_switch_query->finalized = true;
+				}
+			}
+		}
+
+		for (auto& [thread_id, bucket] : context_switch_buckets)
+		{
+			std::lock_guard lock(bucket->mutex);
+			bucket->queries.clear();
 		}
 	}
 
@@ -678,13 +879,19 @@ namespace UEBabyPram::InsightFilter
 		// drain what is left, so whatever the tasks did not consume is analyzed here, before the report is built.
 		FinishPendingAnalysis();
 
+		// The whole trace is analyzed, so the frame query stream is complete and the pending frame queries are
+		// settled before the id-keyed statistics are moved into the name-keyed map.
+		game_frame_recoder.Flush();
+		ProcessPendingFrameQueries(true);
+
 		// Every recording task merged its local list into the shared id-keyed statistics, and the names are resolved
 		// into the map which the report reads now that the whole trace is analyzed.
 		ResolveEventStatistics();
 
 		// The whole trace is analyzed, so the block which is still being written by the streamer is completed and
-		// given to the listeners of the occurrences, which makes them carry the last events of the trace as well.
-		context_switch_streamer.Flush();
+		// the pending top occurrence queries are settled with the final query stream before the statistics are built.
+		context_switch_event_list.Flush();
+		SettlePendingContextSwitchQueries();
 
 		// Nothing is merged by name here: every occurrence is accumulated into the statistic of the name of its event
 		// while the stack trees are analyzed, so only the values which are built from the whole count are built now,
@@ -731,22 +938,18 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		// The context switch events are complete now, so an occurrence reads the time which its thread spent out of the
-		// CPU from its listener. A range without a collected context switch event is active in the whole range, so its
-		// context switch time stays zero.
+		// CPU from its query. A range without a context switch event is active in the whole range, so its context switch
+		// time stays zero.
 		for (auto& occurrence : statistic.top_occurrences)
 		{
-			auto get_context_switch_statis = [&](Potato::Misc::IndexSpan<DurationSec> time_range)
+			if (occurrence.context_switch_query && occurrence.context_switch_query->finalized)
 			{
-				if (occurrence.context_switch_listener)
-				{
-					return occurrence.context_switch_listener->GetContextSwitchStatis(time_range);
-				}
-
-				return ContextSwitchStreamer::Listener::Statis{ time_range.Size(), 0 };
-			};
-
-			auto context_switch_statis = get_context_switch_statis(occurrence.time_range);
-			occurrence.context_switch_time = occurrence.time_range.Size() - context_switch_statis.removed_context_switch_time;
+				occurrence.context_switch_time = occurrence.time_range.Size()
+					- occurrence.context_switch_query->statis.removed_context_switch_time;
+			}
+			else {
+				occurrence.context_switch_time = DurationSec::zero();
+			}
 		}
 
 		// Report the longest occurrence first, and the occurrences of the same duration in the order of their time range.
@@ -833,20 +1036,12 @@ namespace UEBabyPram::InsightFilter
 
 	void EventStatisticParser::RetireMatchingTask()
 	{
-		{
-			std::lock_guard lock(event_view_mutex);
-			analyze_done = running_matching_task_count.fetch_sub(1) == 1;
-		}
-		event_view_bounded_cv.notify_all();
+		analyze_done = running_matching_task_count.fetch_sub(1) == 1;
 	}
 
 	void EventStatisticParser::RetireRecordingTask()
 	{
-		{
-			std::lock_guard lock(occurrence_mutex);
-			recorded_done = running_recording_task_count.fetch_sub(1) == 1;
-		}
-		occurrence_bounded_cv.notify_all();
+		recorded_done = running_recording_task_count.fetch_sub(1) == 1;
 	}
 
 	void EventStatisticParser::OnTaskContext(Potato::Task::Context& context)
@@ -951,20 +1146,30 @@ namespace UEBabyPram::InsightFilter
 		{
 			// Do not take another tree while the occurrence queue is full: yield the matching task back to the
 			// scheduler so the recording task can drain the queue, instead of holding a worker while waiting.
+			if (
+				pending_occurrence_count.load(std::memory_order_acquire) >= pending_queue_multiplier * recording_task_count
+				&& running_recording_task_count.load(std::memory_order_acquire) != 0
+				)
 			{
-				std::lock_guard lock(occurrence_mutex);
-				if (
-					pending_occurrence_storage.size() >= pending_queue_multiplier * recording_task_count
-					&& running_recording_task_count.load() != 0
-					)
-				{
-					yield_for_backpressure = true;
-					break;
-				}
+				yield_for_backpressure = true;
+				break;
 			}
 
 			ThreadCPUEvent event_storage;
 			{
+				// The matching task spins for a bounded time before it gives the worker back to the scheduler, so
+				// a tree which the parse thread is about to publish does not wait for a full task reschedule.
+				std::size_t spin_count = 0;
+				while (
+					pending_event_count.load(std::memory_order_acquire) == 0
+					&& spin_count < 4096
+					&& !stop_async.load(std::memory_order_acquire)
+					)
+				{
+					CpuPause();
+					spin_count += 1;
+				}
+
 				std::lock_guard lock(event_view_mutex);
 				if (pending_event_storage.empty())
 				{
@@ -973,7 +1178,7 @@ namespace UEBabyPram::InsightFilter
 
 				event_storage = std::move(pending_event_storage.front());
 				pending_event_storage.pop_front();
-				event_view_bounded_cv.notify_one();
+				pending_event_count.store(pending_event_storage.size(), std::memory_order_release);
 			}
 
 			// The occurrences are streamed to the recording queue while the tree is matched: the emit callback applies
@@ -1018,7 +1223,7 @@ namespace UEBabyPram::InsightFilter
 			// when the stage is slow, so a one millisecond idle time of the primary task would limit the whole
 			// pipeline to a few trees per millisecond.
 			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::microseconds{
-				is_primary ? 1 : 1000
+				is_primary ? 1 : 10
 			};
 		}
 
@@ -1053,6 +1258,10 @@ namespace UEBabyPram::InsightFilter
 		};
 
 		has_recorded = merge_if_needed() || has_recorded;
+		if (has_pending_frame_queries.load(std::memory_order_acquire))
+		{
+			ProcessPendingFrameQueries(false);
+		}
 
 		for (;;)
 		{
@@ -1066,7 +1275,7 @@ namespace UEBabyPram::InsightFilter
 
 				occurrence_storage = std::move(pending_occurrence_storage.front());
 				pending_occurrence_storage.pop_front();
-				occurrence_bounded_cv.notify_one();
+				pending_occurrence_count.store(pending_occurrence_storage.size(), std::memory_order_release);
 			}
 
 			state.occurrence_count += occurrence_storage.occurrences.size();
@@ -1074,11 +1283,20 @@ namespace UEBabyPram::InsightFilter
 			has_recorded = true;
 
 			has_recorded = merge_if_needed() || has_recorded;
+			if (has_pending_frame_queries.load(std::memory_order_acquire))
+			{
+				ProcessPendingFrameQueries(false);
+			}
 		}
 
 		// The queue may be empty while the local list is still over its threshold because another task held the lock
 		// during the last attempt; try once more before the task waits.
 		has_recorded = merge_if_needed() || has_recorded;
+
+		if (has_pending_frame_queries.load(std::memory_order_acquire))
+		{
+			ProcessPendingFrameQueries(false);
+		}
 
 		// The analysis is done and the matching stage is done as well, so nothing can be queued any more: the queue
 		// was drained above, which are the last of its occurrences, and the remaining local list is merged before the
@@ -1100,7 +1318,7 @@ namespace UEBabyPram::InsightFilter
 			// The primary task polls quickly because the bounded occurrence queue waits for it to make room, while
 			// the secondary tasks wait longer so they do not spin on an idle stage.
 			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::microseconds{
-				is_primary ? 1 : 1000
+				is_primary ? 1 : 10
 			};
 		}
 
@@ -1181,6 +1399,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			std::lock_guard lock(occurrence_mutex);
 			occurrence_storages.swap(pending_occurrence_storage);
+			pending_occurrence_count.store(0, std::memory_order_release);
 		}
 
 		{
@@ -1196,6 +1415,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			std::lock_guard lock(event_view_mutex);
 			event_storages.swap(pending_event_storage);
+			pending_event_count.store(0, std::memory_order_release);
 		}
 
 		for (auto& event_storage : event_storages)
@@ -1214,75 +1434,50 @@ namespace UEBabyPram::InsightFilter
 
 	void EventStatisticParser::BuildFrameStatistic(EventStatistic& statistic)
 	{
-		std::size_t frame_count = game_frame_recoder.GetFrameCount();
-		if (frame_count == 0 || statistic.occurrence_time_ranges.empty())
+		if (statistic.frame_accumulators.empty())
 		{
 			return;
 		}
 
-		// The count of the occurrences of the event and the time which they took inside every game frame.
-		struct FrameRecord
+		// The frames are ordered by the frame index before they are merged by the count of the occurrences which
+		// they carry, so a tie of the longest frame keeps the frame which the earlier frame index carries.
+		std::pmr::vector<std::pair<std::size_t, EventStatistic::FrameAccumulator const*>> frame_records(&shared_resource);
+		frame_records.reserve(statistic.frame_accumulators.size());
+		for (auto const& [frame_index, accumulator] : statistic.frame_accumulators)
 		{
-			std::size_t count = 0;
-			DurationSec total_duration = DurationSec::zero();
-		};
-
-		// The records are built by several archiving tasks at once, so their storage is taken from the shared pool.
-		std::pmr::vector<FrameRecord> frame_records(&shared_resource);
-		frame_records.resize(frame_count);
-
-		for (auto& occurrence_time_range : statistic.occurrence_time_ranges)
-		{
-			// The frame of an occurrence is the one which carries its beginning; a point before the begin of the
-			// located frame belongs to no frame.
-			std::size_t frame_index = game_frame_recoder.LocateFirstFrameIndex(occurrence_time_range.Begin());
-			if (frame_index >= frame_count)
-			{
-				continue;
-			}
-
-			if (occurrence_time_range.Begin() < game_frame_recoder.GetFrameTimeRange(frame_index).Begin())
-			{
-				continue;
-			}
-
-			frame_records[frame_index].count += 1;
-			frame_records[frame_index].total_duration += occurrence_time_range.Size();
+			frame_records.emplace_back(frame_index, &accumulator);
 		}
+		std::sort(frame_records.begin(), frame_records.end(), [](auto const& left, auto const& right) {
+			return left.first < right.first;
+		});
 
 		// The frames are merged by the count of the occurrences which they carry.
-		for (std::size_t frame_index = 0; frame_index < frame_records.size(); ++frame_index)
+		for (auto const& [frame_index, frame_record] : frame_records)
 		{
-			auto const& frame_record = frame_records[frame_index];
-			if (frame_record.count == 0)
-			{
-				continue;
-			}
-
 			auto find = std::find_if(
 				statistic.frame_count_statistics.begin(),
 				statistic.frame_count_statistics.end(),
-				[&](EventStatistic::FrameCountStatistic const& ite) { return ite.count == frame_record.count; }
+				[&](EventStatistic::FrameCountStatistic const& ite) { return ite.count == frame_record->count; }
 			);
 
 			if (find == statistic.frame_count_statistics.end())
 			{
 				auto& frame_count_statistic = statistic.frame_count_statistics.emplace_back();
-				frame_count_statistic.count = frame_record.count;
+				frame_count_statistic.count = frame_record->count;
 				frame_count_statistic.frame_count = 1;
-				frame_count_statistic.mean_duration = frame_record.total_duration;
-				frame_count_statistic.longest_frame_time_range = game_frame_recoder.GetFrameTimeRange(frame_index);
-				frame_count_statistic.longest_frame_duration = frame_record.total_duration;
+				frame_count_statistic.mean_duration = frame_record->total_duration;
+				frame_count_statistic.longest_frame_time_range = frame_record->frame_time_range;
+				frame_count_statistic.longest_frame_duration = frame_record->total_duration;
 			}
 			else {
 				find->frame_count += 1;
-				find->mean_duration += frame_record.total_duration;
+				find->mean_duration += frame_record->total_duration;
 
 				// Every count keeps the frame of that count in which the event took the most time.
-				if (frame_record.total_duration > find->longest_frame_duration)
+				if (frame_record->total_duration > find->longest_frame_duration)
 				{
-					find->longest_frame_duration = frame_record.total_duration;
-					find->longest_frame_time_range = game_frame_recoder.GetFrameTimeRange(frame_index);
+					find->longest_frame_duration = frame_record->total_duration;
+					find->longest_frame_time_range = frame_record->frame_time_range;
 				}
 			}
 		}
@@ -1712,7 +1907,7 @@ namespace UEBabyPram::InsightFilter
 
 		// A trace which carries no context switch event carries no such time, the report tells it instead of printing
 		// the CS column as if the thread was always on the CPU.
-		if (!context_switch_streamer.HasContextSwitchEvent())
+		if (!context_switch_event_list.HasContextSwitchEvent())
 		{
 			OutputNoContextSwitchEventNote(printer);
 		}

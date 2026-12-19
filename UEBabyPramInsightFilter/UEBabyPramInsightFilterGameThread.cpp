@@ -15,8 +15,8 @@ namespace UEBabyPram::InsightFilter
 
 	GameThreadParser::GameThreadParser(Config in_config)
 		: resource(in_config.resource)
-		, shared_resource(in_config.resource)
-		, context_switch_streamer(ContextSwitchStreamer::Config{ 3, DurationSec{ 1 }, &shared_resource, &shared_resource })
+		, shared_resource(&resource)
+		, context_switch_event_list(ContextSwitchEventList::Config{ &shared_resource, 3, DurationSec{ 1 }, 4 })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, event_records(&resource)
 		, frame_summaries(&resource)
@@ -118,13 +118,19 @@ namespace UEBabyPram::InsightFilter
 					}
 				}
 
-				// The listener of the frame collects the context switch events of its time range. It is shared by
-				// the frame record and the CSV summary, and a frame which is dropped keeps it only when the CSV
-				// file carries the frame.
-				auto listener = context_switch_streamer.AddListener(game_thread_system_id, current_time_range);
+				// The snapshot carries the context switch events of the frame time range. It is shared by the frame
+				// record and the CSV summary, and a frame which is dropped keeps it only when the CSV file carries it.
+				std::shared_ptr<ContextSwitchSnapshotState> snapshot;
+				if (csv_path || (max_record_frame != 0 && duration >= min_record_duration))
+				{
+					snapshot = std::make_shared<ContextSwitchSnapshotState>();
+					snapshot->thread_system_id = game_thread_system_id;
+					snapshot->time_range = current_time_range;
+					context_switch_snapshot_resolver.Add(context_switch_event_list, snapshot);
+				}
 				if (csv_path)
 				{
-					frame_summaries.push_back(FrameSummary{ current_time_range, duration, listener });
+					frame_summaries.push_back(FrameSummary{ current_time_range, duration, snapshot });
 				}
 
 				if (max_record_frame == 0)
@@ -144,7 +150,7 @@ namespace UEBabyPram::InsightFilter
 				record.frame_index = total_count;
 				record.duration = duration;
 				record.time_range = current_time_range;
-				record.context_switch_listener = listener;
+				record.context_switch_snapshot = std::move(snapshot);
 
 				// The frames are buffered and the buffer is only sorted when it carries more than max_record_frame plus
 				// the slack, so the sort is paid once per slack frames instead of once per frame: the sort keeps the
@@ -174,10 +180,9 @@ namespace UEBabyPram::InsightFilter
 	{
 		Parser::AllAnalyzeDone();
 
-		// The whole trace is analyzed, so the block which is still being written by the streamer is completed and
-		// given to the listeners of the frames, which is what makes the listeners carry the last events of the trace
-		// as well when their statistic is read below.
-		context_switch_streamer.Flush();
+		// The whole trace is analyzed, so the final context switch blocks are completed before the frames are read.
+		context_switch_event_list.Flush();
+		context_switch_snapshot_resolver.Settle(context_switch_event_list);
 
 		// The records are only sorted when the buffer is over its limit, so the frames which were added after the last
 		// sort are not in order yet: the buffer is sorted from the longest frame to the shortest one here, which is the
@@ -196,12 +201,12 @@ namespace UEBabyPram::InsightFilter
 			// The totals and the frame rate are accumulated while the frames are analyzed, and event_records
 			// is already the sorted top list, so only the exclude time lists of the kept frames are built here.
 			auto StatisRecord = [this](ThreadCPUEventView view, std::pmr::vector<CrossFrameEventRecord>& output, std::size_t frame_index) {
-				// The context switch statis of a range is asked from the listener of the frame, and a frame which
-				// carries no listener carries no context switch event, so the whole range is its active time.
+				// The context switch statis of a range is asked from the snapshot of the frame, and a frame which
+				// carries no snapshot carries no context switch event, so the whole range is its active time.
 				auto context_switch_provider = [this, frame_index](Potato::Misc::IndexSpan<DurationSec> range) {
-					if (auto& listener = event_records[frame_index].context_switch_listener; listener)
+					if (auto const& snapshot = event_records[frame_index].context_switch_snapshot; snapshot)
 					{
-						auto statis = listener->GetContextSwitchStatis(range);
+						auto statis = snapshot->GetContextSwitchStatis(range);
 						return ThreadCPUEventView::ContextSwitchStatis{ statis.removed_context_switch_time, statis.switch_count };
 					}
 					return ThreadCPUEventView::ContextSwitchStatis{ range.Size(), 0 };
@@ -379,11 +384,11 @@ namespace UEBabyPram::InsightFilter
 		{
 			auto const& frame = frame_summaries[index];
 
-			// The context switch time of the frame is read from the listener of the frame, the same as the text report
+			// The context switch time of the frame is read from the snapshot of the frame, the same as the text report
 			// reads it, so the time which the game thread was really on the CPU is the same number in both of them.
-			auto context_switch_statis = frame.context_switch_listener
-				? frame.context_switch_listener->GetContextSwitchStatis(frame.time_range)
-				: ContextSwitchStreamer::Listener::Statis{ frame.time_range.Size(), 0 };
+			auto context_switch_statis = frame.context_switch_snapshot
+				? frame.context_switch_snapshot->GetContextSwitchStatis(frame.time_range)
+				: ContextSwitchEventList::Statis{ frame.time_range.Size(), 0 };
 
 			// The time which the frame was really on the CPU is the time with the context switch time removed, which is
 			// what the statis carries, so the column is the same number as the ENCS of the text report.
@@ -424,7 +429,7 @@ namespace UEBabyPram::InsightFilter
 		// The context switch time of an event is the time which the thread spent out of the CPU, so a trace which
 		// carries no context switch event carries no such time, and the report tells it instead of reporting 0 as the
 		// time which the thread was switched out.
-		if (!context_switch_streamer.HasContextSwitchEvent())
+		if (!context_switch_event_list.HasContextSwitchEvent())
 		{
 			OutputNoContextSwitchEventNote(printer);
 		}
@@ -591,11 +596,11 @@ namespace UEBabyPram::InsightFilter
 			++count;
 			auto range = ite.time_range;
 
-			// The context switch time of the frame is read from the listener of the frame, a frame which carries no
-			// listener carries no context switch event, so the whole range is its active time.
-			auto context_switch_static = ite.context_switch_listener
-				? ite.context_switch_listener->GetContextSwitchStatis(range)
-				: ContextSwitchStreamer::Listener::Statis{ range.Size(), 0 };
+			// The context switch time of the frame is read from the snapshot of the frame, a frame which carries no
+			// snapshot carries no context switch event, so the whole range is its active time.
+			auto context_switch_static = ite.context_switch_snapshot
+				? ite.context_switch_snapshot->GetContextSwitchStatis(range)
+				: ContextSwitchEventList::Statis{ range.Size(), 0 };
 
 			DisplayTimePoint start_duration{ range.Begin() };
 			DisplayTimePoint end_duration{ range.End() };
@@ -705,17 +710,17 @@ namespace UEBabyPram::InsightFilter
 
 	void GameThreadParser::ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration)
 	{
-		// The listeners only exist for the frames of the game thread, so an event of a thread which is not discovered
-		// yet, or which is not the game thread, carries no time which is read: it is dropped before it enters the
-		// streamer.
+		// The events are only stored for the game thread, so an event of a thread which is not discovered yet, or
+		// which is not the game thread, carries no time which is read.
 		auto thread_info = GetThreadInfo(thread_id);
 		if (!thread_info || !IsThreadRequired(thread_info->thread_id))
 		{
 			return;
 		}
 
-		// The events are streamed to the listeners of the recorded frames, so a frame reads the time which the game
-		// thread spent out of the CPU from the blocks which its listener collected.
-		context_switch_streamer.AddContextSwitchEvent(thread_id, core_name, duration);
+		if (context_switch_event_list.AddContextSwitchEvent(thread_id, core_name, duration))
+		{
+			context_switch_snapshot_resolver.OnBlockSignal(context_switch_event_list, thread_id);
+		}
 	}
 }
