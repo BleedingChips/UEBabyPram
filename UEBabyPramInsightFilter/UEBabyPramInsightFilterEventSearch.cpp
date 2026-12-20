@@ -15,7 +15,7 @@ namespace UEBabyPram::InsightFilter
 	using namespace InsightParser;
 
 	EventSearchParser::EventSearchParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, events_manager(EventSpecManager::Config{ true, &resource })
 		, event_name_statistics(&resource)
 		, matched_event_ids(&resource)

@@ -1,6 +1,6 @@
 ---
 name: uebabypram-insight-filter
-description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameThread 帧耗时、事件统计/调用树/火焰图、线程搜索、ContextSwitch 每线程每 core 占用、内存 tag 统计与时间线。当需要定位卡顿、统计函数耗时、查事件定义位置、看 ContextSwitch 占用或内存增长、或写 CSV 报告时使用。
+description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameThread 帧耗时、事件统计/调用树/火焰图、线程搜索、ContextSwitch 每线程每 core 占用、内存 tag 统计与时间线，以及异步资源加载回调打印。当需要定位卡顿、统计函数耗时、查事件定义位置、看 ContextSwitch 占用或内存增长、检查资源加载事件、或写 CSV 报告时使用。
 ---
 
 # UEBabyPramInsightFilter 分析工具
@@ -31,8 +31,9 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | 内存 spec | `-mt <regex>` | 命中的 tag / tracker / tag set |
 | 仅 tracker | `-mtt <regex>` | 只搜 memory tracker |
 | Bookmark | `-bm <query>` | 一层 Chain 匹配解码文本 + Time；只打印事件的时间与文本 |
+| AssetLoading | `-al` | 逐条打印异步资源加载回调：Start/Suspend/Resume、PackageSummary、Linker、ClassInfo、BatchIssued/BatchResolved；目前不统计加载耗时或依赖 |
 
-`-r -es -ex -ed -ef -ts -cs -ms -mv -mt -mtt -bm` 互斥。
+`-r -es -ex -ed -ef -ts -cs -ms -mv -mt -mtt -bm -al` 互斥，`-al` 不接 query。
 
 ## 通用参数
 
@@ -260,6 +261,7 @@ $t   = "<trace 路径>"
 & $exe -f $t -mtt ".*"                                         # 15 tracker 列表
 & $exe -f $t -cs "%" -o ".\out\context_switch.txt"              # 16 每线程每 core 的 ContextSwitch 占用
 & $exe -f $t -cs "%&Time=[7m20s,7m30s]&Thread=(^.*GameThread.*^)"  # 17 指定时间窗与线程
+& $exe -f $t -al -o ".\out\asset_loading.txt"                    # 18 异步资源加载回调
 ```
 
 P/C 示例：`-es "(^FEngineLoop::Tick^)&C:(^UWorld::Tick^)"` 只统计内部含 `UWorld::Tick` 的帧循环；`-es "%(^UObject::Serialize^)"` 把所有序列化调用合并成一个统计。
@@ -268,7 +270,7 @@ P/C 示例：`-es "(^FEngineLoop::Tick^)&C:(^UWorld::Tick^)"` 只统计内部含
 
 | 组合 | 规则 |
 |------|------|
-| 模式 | `-r -es -ed -ef -ts -cs -ms -mv -mt -mtt` 只能给一个 |
+| 模式 | `-r -es -ex -ed -ef -ts -cs -ms -mv -mt -mtt -bm -al` 只能给一个 |
 | `-csv` | 只能配 `-es`、`-ms`、`-mv` 或默认模式；不能与 `-o`/`-a` 同时用 |
 | `-fs` | 只能配 `-ef`；不能与 `-o`/`-a` 同时用 |
 | `-mt` / `-mtt` | 二者互斥 |

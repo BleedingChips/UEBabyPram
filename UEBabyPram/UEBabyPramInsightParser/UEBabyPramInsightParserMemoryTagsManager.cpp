@@ -6,7 +6,7 @@ import std;
 namespace UEBabyPram::InsightParser
 {
 	MemoryTagsManager::MemoryTagsManager(Config in_config)
-		: resource(in_config.resource)
+		: resource(DefaultPoolOptions, in_config.resource)
 		, string_blocks(&resource)
 	{
 	}

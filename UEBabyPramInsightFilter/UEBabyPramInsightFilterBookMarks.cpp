@@ -61,7 +61,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	BookMarksParser::BookMarksParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, specs(&resource)
 		, events(&resource)
 		, query(std::move(in_config.query))

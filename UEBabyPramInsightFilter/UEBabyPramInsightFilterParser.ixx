@@ -1,9 +1,6 @@
 module;
 
 #include <cassert>
-#if defined(_MSC_VER)
-#include <immintrin.h>
-#endif
 #include <re2/re2.h>
 
 export module UEBabyPramInsightFilterParser;
@@ -18,11 +15,7 @@ export namespace UEBabyPram::InsightFilter
 
 	inline void CpuPause()
 	{
-#if defined(_MSC_VER)
-		_mm_pause();
-#else
 		std::this_thread::yield();
-#endif
 	}
 	
 	struct Parser : public InsightParser::ParserInterface
@@ -32,43 +25,45 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnTaskContext(Potato::Task::Context& context) {}
 	};
 
-	// The deferred context switch snapshot of one saved stack tree or one frame. The snapshot is captured when
-	// QueryContextSwitchStatus reports that its range is Normal; a Lost range or a range which is still pending
-	// when the trace ends is settled from the final query stream after Flush.
-	struct ContextSwitchSnapshotState
+	// One time range which has to read its context switch statistic. The statistic is accumulated when a
+	// new query block of its thread has been written into the query area, or by the final forced query.
+	// A range which has fallen before the retained blocks is abandoned with the fallback statistic, which
+	// tells that no context switch time is known for it.
+	struct ContextSwitchStatisEntry
 	{
 		ThreadSystemID thread_system_id;
 		Potato::Misc::IndexSpan<DurationSec> time_range;
-		ContextSwitchEventSnapshot snapshot;
-		ContextSwitchEventList::QueryStatus status = ContextSwitchEventList::QueryStatus::Pending;
-		bool captured = false;
-
-		ContextSwitchEventList::Statis GetContextSwitchStatis(Potato::Misc::IndexSpan<DurationSec> range) const
-		{
-			if (!captured)
-			{
-				return ContextSwitchEventList::Statis{ range.Size(), 0 };
-			}
-			return snapshot.GetContextSwitchStatis(range);
-		}
+		ContextSwitchEventList::Statis statis;
+		std::size_t thread_version = 0;
+		bool updated = false;
 	};
 
-	struct ContextSwitchSnapshotResolver
+	// The list of the time ranges which still wait for their context switch statistic. Every entry is
+	// marked when it is added, and an entry is only queried again while it is not updated. An entry which
+	// is updated by a block signal, by being abandoned, or by the final forced query is dropped from the
+	// pending list, so a range which is already answered is not walked again on the later signals.
+	struct ContextSwitchStatisList
 	{
-		void Add(
+		std::shared_ptr<ContextSwitchStatisEntry> Add(
 			ContextSwitchEventList const& list,
-			std::shared_ptr<ContextSwitchSnapshotState> state
+			ThreadSystemID thread_system_id,
+			Potato::Misc::IndexSpan<DurationSec> time_range,
+			std::pmr::memory_resource* resource = std::pmr::get_default_resource()
 		)
 		{
-			state->status = list.QueryContextSwitchStatus(state->thread_system_id, state->time_range);
-			if (state->status == ContextSwitchEventList::QueryStatus::Normal)
-			{
-				state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
-				state->captured = true;
-				return;
-			}
+			auto entry = std::allocate_shared<ContextSwitchStatisEntry>(
+				std::pmr::polymorphic_allocator<ContextSwitchStatisEntry>{ resource }
+			);
+			entry->thread_system_id = thread_system_id;
+			entry->time_range = time_range;
 
-			pending.push_back(state);
+			std::lock_guard lock(mutex);
+			UpdateEntry(list, *entry, false);
+			if (!entry->updated)
+			{
+				pending.push_back(entry);
+			}
+			return entry;
 		}
 
 		void OnBlockSignal(
@@ -76,53 +71,83 @@ export namespace UEBabyPram::InsightFilter
 			ThreadSystemID thread_system_id
 		)
 		{
-			std::vector<std::weak_ptr<ContextSwitchSnapshotState>> remaining;
-			remaining.reserve(pending.size());
-			for (auto const& weak_state : pending)
+			std::lock_guard lock(mutex);
+
+			std::size_t write_index = 0;
+			for (std::size_t read_index = 0; read_index < pending.size(); ++read_index)
 			{
-				auto state = weak_state.lock();
-				if (!state || state->captured)
+				auto const& weak_entry = pending[read_index];
+				auto entry = weak_entry.lock();
+				if (!entry || entry->updated)
 				{
-					continue;
-				}
-				if (state->thread_system_id != thread_system_id)
-				{
-					remaining.push_back(state);
 					continue;
 				}
 
-				state->status = list.QueryContextSwitchStatus(state->thread_system_id, state->time_range);
-				if (state->status == ContextSwitchEventList::QueryStatus::Normal)
+				if (entry->thread_system_id == thread_system_id)
 				{
-					state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
-					state->captured = true;
-					continue;
+					UpdateEntry(list, *entry, false);
+					if (entry->updated)
+					{
+						continue;
+					}
 				}
 
-				// A Lost range waits for the final Flush as well, so it is kept in the pending list without
-				// computing an incomplete statistic on every block signal.
-				remaining.push_back(state);
+				if (write_index != read_index)
+				{
+					pending[write_index] = weak_entry;
+				}
+				write_index += 1;
 			}
-			pending.swap(remaining);
+			pending.resize(write_index);
 		}
 
 		void Settle(ContextSwitchEventList const& list)
 		{
-			for (auto const& weak_state : pending)
+			std::lock_guard lock(mutex);
+
+			for (auto const& weak_entry : pending)
 			{
-				auto state = weak_state.lock();
-				if (!state || state->captured)
+				auto entry = weak_entry.lock();
+				if (!entry || entry->updated)
 				{
 					continue;
 				}
 
-				state->snapshot = list.CreateSnapshot(state->thread_system_id, state->time_range);
-				state->captured = true;
+				UpdateEntry(list, *entry, true);
 			}
 			pending.clear();
 		}
 
-		std::vector<std::weak_ptr<ContextSwitchSnapshotState>> pending;
+	protected:
+
+		static void UpdateEntry(ContextSwitchEventList const& list, ContextSwitchStatisEntry& entry, bool force)
+		{
+			auto result = list.QueryContextSwitchStatis(
+				entry.thread_system_id,
+				entry.time_range,
+				entry.thread_version,
+				force
+			);
+			entry.thread_version = result.thread_version;
+
+			if (result.queried)
+			{
+				entry.statis = result.statis;
+				entry.updated = true;
+				return;
+			}
+
+			// The range is already before the retained blocks. It can never become queryable again, so it is
+			// abandoned with the fallback statistic instead of being kept on the pending list.
+			if (result.position == ContextSwitchEventList::QueryPosition::Left)
+			{
+				entry.statis = ContextSwitchEventList::Statis{ entry.time_range.Size(), 0 };
+				entry.updated = true;
+			}
+		}
+
+		std::mutex mutex;
+		std::vector<std::weak_ptr<ContextSwitchStatisEntry>> pending;
 	};
 
 	// The limit of a buffered top-N list: the count which is reported plus a slack of half of that count capped at

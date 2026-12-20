@@ -14,8 +14,8 @@ import std;
 namespace UEBabyPram::InsightFilter
 {
 	EventDetailParser::EventDetailParser(Config config)
-		: resource(config.resource)
-		, context_switch_event_list(ContextSwitchEventList::Config{ &resource, 3, DurationSec{ 1 }, 4 })
+		: resource(InsightParser::DefaultPoolOptions, config.resource)
+		, context_switch_event_list(ContextSwitchEventList::Config{ &resource, 3, DurationSec{ 1 }, 10 })
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ { std::move(config.query) }, &resource })
 		, stored_views(&resource)
@@ -103,10 +103,7 @@ namespace UEBabyPram::InsightFilter
 			return;
 		}
 
-		if (context_switch_event_list.AddContextSwitchEvent(thread_id, core_name, duration))
-		{
-			context_switch_snapshot_resolver.OnBlockSignal(context_switch_event_list, thread_id);
-		}
+		context_switch_event_list.AddContextSwitchEvent(thread_id, core_name, duration);
 	}
 
 	void EventDetailParser::OnCPUStackTree(ThreadCPUEvent& event)
@@ -160,15 +157,6 @@ namespace UEBabyPram::InsightFilter
 		auto& stored_view = stored_views.emplace_back(event_scope, &resource);
 		stored_view.duration = duration;
 
-		// The snapshot state is resolved when the query stream carries the complete range of the stack tree, or
-		// by the final Flush when the range becomes Lost or is still pending. The snapshot answers the sub-ranges
-		// of every event of the view.
-		auto snapshot = std::make_shared<ContextSwitchSnapshotState>();
-		snapshot->thread_system_id = event_scope.system_thread_id;
-		snapshot->time_range = *time_range;
-		context_switch_snapshot_resolver.Add(context_switch_event_list, snapshot);
-		stored_view.context_switch_snapshot = std::move(snapshot);
-
 		// The buffer is only sorted when it carries more than max_view_count plus the slack, so the sort is paid once
 		// per slack kept trees instead of once per tree: the sort keeps the longest max_view_count trees of the buffer,
 		// the ones beyond them are the shortest of the buffer and they are dropped, and the shortest of the kept trees
@@ -200,7 +188,6 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		context_switch_event_list.Flush();
-		context_switch_snapshot_resolver.Settle(context_switch_event_list);
 	}
 
 	bool EventDetailParser::PrintToLog(Potato::Log::LogPrinter& printer)
@@ -236,8 +223,9 @@ namespace UEBabyPram::InsightFilter
 			auto const& stored_view = stored_views[view_index];
 
 			// The stored tree is read as a view again, it is the source of the time ranges and of the exclude
-			// time of the events, the context switch statis of every range is asked from the snapshot of the
-			// stack tree.
+			// time of the events, the context switch statis of every range is asked from the retained query
+			// blocks of the list. A sub-range whose blocks have already been dropped is abandoned to its whole
+			// time, which means that no context switch time is known for it.
 			ThreadCPUEventView event_scope = stored_view.storage;
 
 			// The time ranges only decide which stack trees are kept, not which events of a kept tree are
@@ -266,11 +254,14 @@ namespace UEBabyPram::InsightFilter
 				continue;
 			}
 
-			auto context_switch_provider = [&stored_view](Potato::Misc::IndexSpan<DurationSec> range) {
-				auto statis = stored_view.context_switch_snapshot
-					? stored_view.context_switch_snapshot->GetContextSwitchStatis(range)
-					: ContextSwitchEventList::Statis{ range.Size(), 0 };
-				return ThreadCPUEventView::ContextSwitchStatis{ statis.removed_context_switch_time, statis.switch_count };
+			auto context_switch_provider = [this, &stored_view](Potato::Misc::IndexSpan<DurationSec> range) {
+				auto result = context_switch_event_list.QueryContextSwitchStatis(
+					stored_view.storage.system_thread_id,
+					range,
+					0,
+					true
+				);
+				return ThreadCPUEventView::ContextSwitchStatis{ result.statis.removed_context_switch_time, result.statis.switch_count };
 			};
 
 			// Print one reported tree: the events are in the order of the call, and the depth of an event is

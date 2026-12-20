@@ -6,7 +6,7 @@ namespace
 {
 	// The version of the tool, which -v --version reports. It is kept in the command line of this tool only, so the
 	// insight filter carries its own version and a new version of one tool never rebuilds the other one.
-	constexpr std::string_view version = "1.2";
+	constexpr std::string_view version = "1.3";
 }
 
 std::u8string_view general_help_string = u8R"(
@@ -25,6 +25,8 @@ Commands:
   -v, --version                Show the version of the tool
 
   -f, --file <path>            The one .log file to read
+  -t, --test_ue5_log           Print true if the file contains a complete UE5 log line, otherwise false
+                               This mode does not filter, so it cannot be used with -c or an output option
   -c, --condition <statement>  Add a filter condition; repeat for OR, use & and | inside one condition
   -o, --output <path>          Write the matched lines into this file
 
@@ -144,6 +146,10 @@ namespace UEBabyPram::LogFilter
 					return -1;
 				}
 			}
+			else if (argv_string == "-t" || argv_string == "--test_ue5_log")
+			{
+				setting.test_ue5_log = true;
+			}
 			else if (argv_string == "-c" || argv_string == "--condition")
 			{
 				if (i + 1 < argc)
@@ -241,6 +247,12 @@ namespace UEBabyPram::LogFilter
 		if (!file_given)
 		{
 			LogToConsole<Log::LogLevel::Error, L"Require a target file with -f --file, use -h for detailed help">();
+			return -1;
+		}
+
+		if (setting.test_ue5_log && (static_cast<bool>(processor) || output_given || line_mode_given || frame_given || range_given))
+		{
+			LogToConsole<Log::LogLevel::Error, L"-t --test_ue5_log only tests the file, so it can not be used with -c, -o, -oml, -osf or -or">();
 			return -1;
 		}
 

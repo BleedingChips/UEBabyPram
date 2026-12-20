@@ -49,7 +49,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	MemoryTagSearchParser::MemoryTagSearchParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, memory_tags_manager(MemoryTagsManager::Config{ &resource })
 		, matcher(std::move(in_config.matcher))
 		, kind(in_config.kind)

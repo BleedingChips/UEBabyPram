@@ -86,18 +86,6 @@ export namespace UEBabyPram::InsightFilter
 			std::optional<std::filesystem::path> csv_path;
 		};
 
-		// The context switch statistic of one occurrence is resolved by a streaming query against the
-		// ContextSwitchEventList. The query is created when the occurrence enters the top buffer and is kept
-		// by the occurrence, so the occurrence can read the final statistic after the analysis is done.
-		struct ContextSwitchQuery
-		{
-			ThreadSystemID thread_system_id;
-			Potato::Misc::IndexSpan<DurationSec> time_range;
-			ContextSwitchEventList::Statis statis;
-			ContextSwitchEventList::QueryStatus status = ContextSwitchEventList::QueryStatus::Pending;
-			bool finalized = false;
-		};
-
 		// One of the longest occurrences of an event name, with what the report tells about it.
 		struct TopEventOccurrence
 		{
@@ -111,8 +99,8 @@ export namespace UEBabyPram::InsightFilter
 			DurationSec context_switch_time = DurationSec::zero();
 			// The thread which the occurrence happened on, the name is resolved from the thread info in PrintToLog.
 			ThreadID thread_id;
-			// The streaming query which resolves the context switch time of the occurrence's range.
-			std::shared_ptr<ContextSwitchQuery> context_switch_query;
+			// The entry which resolves the context switch statistic of the occurrence's range.
+			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
 		};
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
@@ -195,12 +183,15 @@ export namespace UEBabyPram::InsightFilter
 		using EventStatisticIdMap = std::unordered_map<EventID, EventStatistic>;
 
 		// One occurrence which waits for the frame which carries its beginning. The query is retried by the recording
-		// tasks while a frame is pending and settled from the final query stream after Flush.
+		// tasks while a frame is pending and settled from the final query after Flush. The version is the version of
+		// the frame query area which the occurrence has already seen. Only the time point and the duration are kept,
+		// the range of the occurrence is not needed once its beginning is selected for the frame lookup.
 		struct PendingFrameQuery
 		{
-			Potato::Misc::IndexSpan<DurationSec> occurrence_time_range;
+			DurationSec occurrence_time = DurationSec::zero();
 			DurationSec duration = DurationSec::zero();
 			EventStatistic* statistic = nullptr;
+			std::size_t thread_version = 0;
 		};
 
 		// One occurrence of the stack tree which the query system matched: the event and the query. The exclude time is
@@ -378,15 +369,8 @@ export namespace UEBabyPram::InsightFilter
 		// Update the frame statistics of one occurrence which is being recorded. When the frame is not complete
 		// yet the occurrence waits in the pending list for the frame query signal.
 		void RecordFrameOccurrenceLocked(EventStatistic& statistic, Potato::Misc::IndexSpan<DurationSec> time_range);
-		// Resolve the pending frame queries against the current frame query stream.
+		// Resolve the pending frame queries against the retained frame query area.
 		void ProcessPendingFrameQueries(bool final);
-		// Create the context switch query of one top occurrence and resolve it immediately when the range is
-		// already complete, or register it in the per-thread bucket when it still waits for context switch blocks.
-		std::shared_ptr<ContextSwitchQuery> CreateContextSwitchQuery(ThreadSystemID system_thread_id, Potato::Misc::IndexSpan<DurationSec> time_range);
-		// Resolve the pending queries which wait for the given thread when its context switch blocks complete.
-		void ProcessPendingContextSwitchQueries(ThreadSystemID system_thread_id);
-		// Resolve every query which is still pending after the final Flush of the context switch events.
-		void SettlePendingContextSwitchQueries();
 		// Build the statistics which are merged by the count of the occurrences inside one game frame, and find the
 		// frame in which the event took the most time.
 		void BuildFrameStatistic(EventStatistic& statistic);
@@ -413,9 +397,11 @@ export namespace UEBabyPram::InsightFilter
 		// are created and used by both of the threads.
 		std::pmr::synchronized_pool_resource shared_resource;
 
-		// The streamed context switch events of every thread, the pending top occurrence queries read the recent
+		// The streamed context switch events of every thread, the pending top occurrence ranges read the recent
 		// blocks and accumulate their range statistic while the trace is parsed.
 		ContextSwitchEventList context_switch_event_list;
+		// The ranges which still wait for the context switch blocks of their thread.
+		ContextSwitchStatisList context_switch_statis_list;
 		// The recorder of the game frames, the frames are grouped into the game frame statistics of the occurrences.
 		// They are only collected when Config::detailed is set, because those statistics are their only reader.
 		GameFrameRecoder game_frame_recoder;
@@ -491,15 +477,7 @@ export namespace UEBabyPram::InsightFilter
 		// The local occurrence list of every recording task, indexed by the task slot.
 		std::array<RecordingTaskState, max_stage_task_count> recording_task_states;
 
-		// The pending top occurrence queries are bucketed by the system thread id, so a context switch block
-		// completion of one thread only looks at the queries of that thread.
-		struct PendingContextSwitchBucket
-		{
-			std::mutex mutex;
-			std::vector<std::weak_ptr<ContextSwitchQuery>> queries;
-		};
-		std::mutex context_switch_bucket_mutex;
-		std::unordered_map<ThreadSystemID, std::unique_ptr<PendingContextSwitchBucket>> context_switch_buckets;
+		// The pending frame queries are retried when a game frame block completes.
 		std::vector<PendingFrameQuery> pending_frame_queries;
 		std::atomic_bool has_pending_frame_queries{ false };
 		std::atomic_bool has_new_frame_query_blocks{ false };

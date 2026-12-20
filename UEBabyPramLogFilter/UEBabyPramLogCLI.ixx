@@ -23,6 +23,8 @@ export namespace UEBabyPram::LogFilter
 	{
 		// The one input file of the run.
 		std::filesystem::path input_file;
+		// Whether the run only tests whether the input is a valid UE5 log, instead of filtering it.
+		bool test_ue5_log = false;
 		// The file which the matched lines are written into, empty when the run only counts the matches and
 		// writes no log.
 		std::filesystem::path output_file;

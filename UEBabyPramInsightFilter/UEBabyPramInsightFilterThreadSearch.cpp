@@ -15,7 +15,7 @@ namespace UEBabyPram::InsightFilter
 	using namespace InsightParser;
 
 	ThreadSearchParser::ThreadSearchParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, threads(&resource)
 		, discovered_thread_ids(&resource)
 		, matcher(std::move(in_config.matcher))

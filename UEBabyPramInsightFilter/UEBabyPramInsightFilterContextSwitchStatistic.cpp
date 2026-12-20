@@ -73,7 +73,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	ContextSwitchStatisticParser::ContextSwitchStatisticParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, query(std::move(in_config.query))
 		, query_text(std::move(in_config.query_text))
 		, thread_filter(&resource)

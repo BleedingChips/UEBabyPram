@@ -48,7 +48,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	EventFlameGraphParser::EventFlameGraphParser(Config config)
-		: resource(config.resource)
+		: resource(InsightParser::DefaultPoolOptions, config.resource)
 		, events_manager(EventSpecManager::Config{ false, &resource })
 		, query_mapping(EventQueryMapping::Config{ { std::move(config.query) }, &resource })
 		, nodes(&resource)

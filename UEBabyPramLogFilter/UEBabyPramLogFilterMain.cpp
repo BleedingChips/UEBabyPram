@@ -26,6 +26,27 @@ namespace
 		Potato::Encode::UnicodeEncoder<char8_t, wchar_t>::EncodeTo(text, std::back_inserter(wide));
 		return wide;
 	}
+
+	// A valid UE5 log line carries every field which the parser can extract: the full time, the frame
+	// count, the category, the level, the message and the source line range.
+	bool IsCompleteUE5LogLine(UEBabyPram::LogParser::LogLine const& log_line)
+	{
+		auto const& time = log_line.property.time;
+		return !time.year.empty()
+			&& !time.month.empty()
+			&& !time.day.empty()
+			&& !time.hour.empty()
+			&& !time.minute.empty()
+			&& !time.second.empty()
+			&& !time.millisecond.empty()
+			&& !time.total.empty()
+			&& !log_line.property.frame_count.empty()
+			&& !log_line.property.category.empty()
+			&& !log_line.property.level.empty()
+			&& !log_line.str.empty()
+			&& !log_line.total_str.empty()
+			&& !log_line.line.IsEmpty();
+	}
 }
 
 int main(int argc, char* argv[])
@@ -78,6 +99,23 @@ int main(int argc, char* argv[])
 	Potato::Document::PlainTextReader::Config reader_config;
 	reader_config.cache_buffer_size = std::min(static_cast<std::size_t>(1024) * 1024 * 100, reader.GetStreamSize());
 	Potato::Document::PlainTextReader plain_reader(reader, reader_config);
+
+	if (setting.test_ue5_log)
+	{
+		bool valid = false;
+		UEBabyPram::LogParser::ForeachLogLine(plain_reader, [&](UEBabyPram::LogParser::LogLine log_line) -> bool {
+			if (IsCompleteUE5LogLine(log_line))
+			{
+				valid = true;
+				return false;
+			}
+			return true;
+		});
+
+		reader.Close();
+		LogToConsole<Log::LogLevel::Display, L"{}">(valid ? L"true" : L"false");
+		return 0;
+	}
 
 	std::filesystem::path temporary_output_path;
 	Potato::Document::DocumentWriter writer;

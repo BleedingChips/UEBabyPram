@@ -62,9 +62,9 @@ export namespace UEBabyPram::InsightFilter
 		// and the count of the tasks which fit into it are kept here.
 		Potato::Task::Context* task_context = nullptr;
 		std::size_t analysis_task_count = 1;
-		// The streamed context switch events, every recorded frame creates a snapshot for its own time range.
+		// The streamed context switch events, every recorded frame reads the statistic of its own time range.
 		ContextSwitchEventList context_switch_event_list;
-		ContextSwitchSnapshotResolver context_switch_snapshot_resolver;
+		ContextSwitchStatisList context_switch_statis_list;
 		EventSpecManager events_manager;
 
 		struct FrameRecord
@@ -78,9 +78,9 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t frame_index = 0;
 			DurationSec duration = DurationSec::zero();
 			Potato::Misc::IndexSpan<DurationSec> time_range;
-			// The snapshot of the context switch events of the frame, so the frame reads the time which the game
-			// thread spent out of the CPU inside the frame.
-			std::shared_ptr<ContextSwitchSnapshotState> context_switch_snapshot;
+			// The entry which carries the context switch statistic of the frame, so the frame reads the time
+			// which the game thread spent out of the CPU inside the frame.
+			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
 			// The events of the copied stack tree and the identity of its thread, the analysis of the frame converts it
 			// back into a view of the whole tree (see ThreadCPUEvent).
 			ThreadCPUEvent storage;
@@ -93,7 +93,7 @@ export namespace UEBabyPram::InsightFilter
 		{
 			Potato::Misc::IndexSpan<DurationSec> time_range;
 			DurationSec duration = DurationSec::zero();
-			std::shared_ptr<ContextSwitchSnapshotState> context_switch_snapshot;
+			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
 		};
 
 		// Write the frames of the default mode into the CSV file of Config::csv_path, the file is created or emptied.

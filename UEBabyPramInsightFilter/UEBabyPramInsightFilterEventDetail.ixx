@@ -63,11 +63,11 @@ export namespace UEBabyPram::InsightFilter
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 		};
 
-		// One saved stack tree: the storage of the events of the whole tree and the context switch snapshot of its
-		// time range, so the time which the thread spent off the CPU is reported for the view and for every event of
-		// it. The view which the parser receives only points into
-		// the events of the parser's tree, so the events are copied into the storage of the saved view (see
-		// ThreadCPUEvent), and the saved view can be reported after the analysis is done.
+		// One saved stack tree: the storage of the events of the whole tree, so the time which the thread spent off
+		// the CPU is reported for the view and for every event of it from the retained query blocks. The view which
+		// the parser receives only points into the events of the parser's tree, so the events are copied into the
+		// storage of the saved view (see ThreadCPUEvent), and the saved view can be reported after the analysis is
+		// done.
 		struct StoredView
 		{
 			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
@@ -78,7 +78,6 @@ export namespace UEBabyPram::InsightFilter
 			// The events of the saved stack tree and the identity of its thread, the report converts it back into a
 			// view of the whole tree.
 			ThreadCPUEvent storage;
-			std::shared_ptr<ContextSwitchSnapshotState> context_switch_snapshot;
 		};
 
 		EventDetailParser(Config config = {});
@@ -89,7 +88,8 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
-		// The context switch events are stored in the event list, and the saved stack trees create a snapshot.
+		// The context switch events are stored in the event list, and the report reads the retained blocks of the
+		// saved stack trees.
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		// Only the threads which the query counts are analyzed, a query which carries a thread
@@ -115,9 +115,8 @@ export namespace UEBabyPram::InsightFilter
 	protected:
 
 		std::pmr::unsynchronized_pool_resource resource;
-		// The streamed context switch events, every saved stack tree creates a snapshot for its own time range.
+		// The streamed context switch events, the report reads the retained blocks of the saved stack trees.
 		ContextSwitchEventList context_switch_event_list;
-		ContextSwitchSnapshotResolver context_switch_snapshot_resolver;
 		EventSpecManager events_manager;
 		// The query system which is built from Config::query, the ids of the events are resolved into
 		// it when they are discovered, so the stack tree is never matched by a name.

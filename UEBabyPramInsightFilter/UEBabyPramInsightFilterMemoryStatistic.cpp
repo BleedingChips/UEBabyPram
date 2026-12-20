@@ -215,7 +215,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	MemoryStatisticParser::MemoryStatisticParser(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, memory_tags_manager(MemoryTagsManager::Config{ &resource })
 		, tag_statistics(&resource)
 		, queries(&resource)

@@ -54,8 +54,8 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	ExcludeStatisticParser::ExcludeStatisticParser(Config in_config)
-		: resource(in_config.resource)
-		, shared_resource(&resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
+		, shared_resource(InsightParser::DefaultPoolOptions, &resource)
 		, query_mapping(EventQueryMapping::Config{
 			std::vector<EventQuery>{ std::move(in_config.query) },
 			&resource

@@ -393,7 +393,7 @@ namespace UEBabyPram::InsightFilter
 	}
 
 	EventQueryMapping::EventQueryMapping(Config in_config)
-		: resource(in_config.resource)
+		: resource(InsightParser::DefaultPoolOptions, in_config.resource)
 		, queries(&resource)
 	{
 		for (auto& query : in_config.queries)

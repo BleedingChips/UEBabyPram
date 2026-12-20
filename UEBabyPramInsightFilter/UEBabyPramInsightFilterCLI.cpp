@@ -6,6 +6,7 @@ module;
 module UEBabyPramInsightFilterCLI;
 
 import UEBabyPramInsightFilterParser;
+import UEBabyPramInsightFilterAssetLoading;
 import UEBabyPramInsightFilterGameThread;
 import UEBabyPramInsightFilterEventFilter;
 import UEBabyPramInsightFilterEventSearch;
@@ -150,6 +151,12 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       query with no time condition selects every time. The report prints the event time and text
       only, not the id or the call stack.
 
+  -al, --asset_loading
+      Print every async asset loading event as a raw callback line: Start/Suspend/ResumeAsyncLoading,
+      PackageSummary, NewLinker/DestroyLinker, ClassInfo and BatchIssued/BatchResolved. The ids are
+      reported with their typed id values and the names with their UTF-8/wide string views. The
+      statistics and the dependency graph are not built yet.
+
   --all_samples
       Split the time range which -mv selects into -mvp equal segments and report the four points
       and the statistics of every segment.
@@ -216,7 +223,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
     with -o or -a either.
     -mt and -mtt can not be used at the same time.
     The modes are exclusive as well: only one of -r, -es, -ex, -ed, -ef, -ts, -cs, -ms, -mv, -mt,
-    -mtt and -bm may be given.
+    -mtt, -bm and -al may be given.
 )HELP">(*Log::GetSTDOutPrinter());
 		}
 	}
@@ -279,6 +286,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		bool search_memory_tag = false;
 		bool statistic_context_switch = false;
 		bool search_book_marks = false;
+		bool asset_loading = false;
 		bool memory_value_all_samples = false;
 		// Whether the report file is named by -o or by -a, the two can not be given at the same time.
 		bool output_given = false;
@@ -903,6 +911,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					return -1;
 				}
 			}
+			else if (argv_string == "-al" || argv_string == "--asset_loading")
+			{
+				asset_loading = true;
+			}
 			else if (argv_string == "-xt" || argv_string == "--exclude_top_count")
 			{
 				if (i + 1 < argc)
@@ -1162,6 +1174,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		// The CSV file is the format of four reports: the statistics of -es, the statistics and the time lines of the memory
 		// tags of -ms and -mv, and the frames of the default mode, which is the mode of no other option. The file names
 		// itself, so it is not mixed with -o or -a.
+		// The asset loading mode prints raw callback lines, so it has no CSV form either.
 		if (csv_path)
 		{
 			if (statistic_event)
@@ -1179,7 +1192,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 				memory_value_config.csv_path = std::move(*csv_path);
 				csv_path.reset();
 			}
-			else if (!search_event && !detail_event && !flame_event && !search_thread && !search_memory_tag && !statistic_memory && !statistic_memory_value && !statistic_context_switch && !search_book_marks && !statistic_exclude)
+			else if (!search_event && !detail_event && !flame_event && !search_thread && !search_memory_tag && !statistic_memory && !statistic_memory_value && !statistic_context_switch && !search_book_marks && !statistic_exclude && !asset_loading)
 			{
 				config.csv_path = std::move(*csv_path);
 				csv_path.reset();
@@ -1271,6 +1284,12 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			return -1;
 		}
 
+		if (asset_loading && (search_event || statistic_event || detail_event || flame_event || search_thread || statistic_memory || statistic_memory_value || search_memory_tag || statistic_context_switch || search_book_marks || statistic_exclude))
+		{
+			Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-al --asset_loading can not be used with another report mode, use -h for detailed help">();
+			return -1;
+		}
+
 		if (search_thread)
 		{
 			setting.parser = std::make_unique<ThreadSearchParser>(std::move(thread_config));
@@ -1314,6 +1333,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		else if (search_event)
 		{
 			setting.parser = std::make_unique<EventSearchParser>(std::move(search_config));
+		}
+		else if (asset_loading)
+		{
+			setting.parser = std::make_unique<AssetLoadingParser>();
 		}
 		else {
 			setting.parser = std::make_unique<GameThreadParser>(config);
