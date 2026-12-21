@@ -21,7 +21,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | 默认 | 无 | 帧率分布 + 最长帧 + 帧内排除时间 |
 | 事件位置 | `-r <regex>` | 事件名 → 定义位置（`-mlc` 限数量） |
 | 事件统计 | `-es <query>` | 每个 query 的命中事件（按名分别统计或合并统计）：次数/总时长/均值 + Top 出现；`-esd` 额外中位数/标准差/时长直方图/按帧调用次数 |
-| Exclude 排行 | `-ex <query>` | 按事件名取最高单次 ExcludeTime 排序（`-xt` 前 X，默认 50），输出最高值/范围/Duration 与该名次数/均值/中位/标准差 |
+| Exclude 排行 | `-ex <query>` | 按事件名取最高单次 ExcludeTime 排序（`-xt` 前 X，默认 50），输出最高值/范围/Duration 与该名次数/均值/标准差 |
 | 详细调用树 | `-ed <query>` | 命中 query 的栈树（`-mvc`/`-mnc`/`-md` 限制规模） |
 | 火焰图 | `-ef <query>` | 折叠火焰图，`-fs` 导出折叠栈文件 |
 | 线程搜索 | `-ts <regex>` | 线程名 + 数量 |
@@ -93,11 +93,11 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 
 ```
 Total GameThread Time / Avg / Frame Rate: 5 档 FPS 分布 + 累计占比（全部帧）
-Top <mrf> Longest GameThread: E / ENCS / TR（只保留最长 N 帧）
+Top <mrf> Longest GameThread: Root / E / ENCS / TR（只保留最长 N 帧）
 Top ExcludeTime In Longgest Frame / In Top <mrf> Frames
 ```
 
-`E` 实际耗时，`ENCS` 去掉上下文切换后的耗时（ENCS 远小于 E ⇒ 在等，不是在算）。总耗时、帧数、帧率与 `-csv` 覆盖**全部帧**；Top 列表只保留最长 `-mrf` 帧（默认 10），`OnCPUStackTree` 阶段边分析边排序，不在 Top N 的帧直接丢弃、不保留事件数据。前 4 帧和后 4 帧受保存 trace 的开销影响；如果它们进入 Top 列表，会在该帧下面额外打印 `Frame <当前>/<总数>` 和 `Recording Begin/End Phase`，并提示可能有误差、仅供参考。
+`Root` 是该帧调用树的最高父节点（根节点）事件名；`E` 实际耗时，`ENCS` 去掉上下文切换后的耗时（ENCS 远小于 E ⇒ 在等，不是在算）。总耗时、帧数、帧率与 `-csv` 覆盖**全部帧**；Top 列表只保留最长 `-mrf` 帧（默认 10），`OnCPUStackTree` 阶段边分析边排序，不在 Top N 的帧直接丢弃、不保留事件数据。前 4 帧和后 4 帧受保存 trace 的开销影响；如果它们进入 Top 列表，会在该帧下面额外打印 `Frame <当前>/<总数>` 和 `Recording Begin/End Phase`，并提示可能有误差、仅供参考。
 
 `-csv` 列：`FrameIndex, Begin_s, End_s, Duration_ms, ENCS_ms, FPS`，覆盖全部帧。
 
@@ -123,10 +123,10 @@ ExcludeStatisticParser Output:
     Event <总事件名数>, Top <打印数>
     [1] <事件名>
         Max Exclude:<... ms>, Range:<起, 末>, Duration:<... ms>
-        Count:<...>, Mean Exclude:<... ms>, Median Exclude:<... ms>, StdDev Exclude:<... ms>
+        Count:<...>, Mean Exclude:<... ms>, StdDev Exclude:<... ms>
 ```
 
-筛选条件与 `-es` 相同；按事件名聚合，同名事件用单次最高 ExcludeTime 排序，`-xt` 限制打印名数（默认 50，0=不限）。`Max Exclude` 是该名最高单次 ExcludeTime，`Range`/`Duration` 是那次出现的时间范围与 Duration；`Count`/均值/中位/标准差覆盖筛选范围内该名的全部出现。ExcludeTime = Duration - 子事件时间。除 `Range` 外，时间值统一用 **ms**，最多 3 位小数。
+筛选条件与 `-es` 相同；按事件名聚合，同名事件用单次最高 ExcludeTime 排序，`-xt` 限制打印名数（默认 50，0=不限）。`Max Exclude` 是该名最高单次 ExcludeTime，`Range`/`Duration` 是那次出现的时间范围与 Duration；`Count`/均值/标准差覆盖筛选范围内该名的全部出现。ExcludeTime = Duration - 子事件时间。除 `Range` 外，时间值统一用 **ms**，最多 3 位小数。
 
 ### `-ed` 详细调用树
 

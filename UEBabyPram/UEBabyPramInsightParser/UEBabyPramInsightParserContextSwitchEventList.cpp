@@ -38,8 +38,15 @@ namespace UEBabyPram::InsightParser
 		blocks.clear();
 
 		// The query area keeps the recent blocks: the earliest block is dropped only while the count
-		// is over the limit and the retained blocks cover more than the minimum span.
-		while (thread.query_blocks.size() > max_query_block_count && thread.query_blocks.size() > 1)
+		// is over the limit and the retained blocks cover more than the minimum span. A single write
+		// operation removes at most two blocks for the thread, so a writer which published many blocks
+		// does not erase the whole retained history at once.
+		std::size_t removed_block_count = 0;
+		while (
+			thread.query_blocks.size() > max_query_block_count
+			&& thread.query_blocks.size() > 1
+			&& removed_block_count < 2
+			)
 		{
 			auto const retained_span = thread.query_blocks.back()->time_range.End()
 				- thread.query_blocks.front()->time_range.Begin();
@@ -49,6 +56,7 @@ namespace UEBabyPram::InsightParser
 			}
 
 			thread.query_blocks.erase(thread.query_blocks.begin());
+			removed_block_count += 1;
 		}
 
 		thread.has_time_range = !thread.query_blocks.empty();

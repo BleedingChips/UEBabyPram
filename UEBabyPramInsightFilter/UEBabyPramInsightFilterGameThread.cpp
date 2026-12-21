@@ -48,22 +48,12 @@ namespace UEBabyPram::InsightFilter
 
 	void GameThreadParser::OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line)
 	{
-		if (event_name == L"FEngineLoop::Tick")
-		{
-			tick_event_id.push_back(id);
-		}
 		events_manager.AddEvent(id, event_name, file_name, file_line);
 	}
 
 	void GameThreadParser::OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name)
 	{
-		if (events_manager.AddEvent(id, event_name, {}, 0))
-		{
-			if (event_name == u8"FEngineLoop::Tick")
-			{
-				tick_event_id.push_back(id);
-			}
-		}
+		events_manager.AddEvent(id, event_name, {}, 0);
 	}
 
 	bool GameThreadParser::IsThreadRequired(ThreadID thread_id) const
@@ -87,22 +77,21 @@ namespace UEBabyPram::InsightFilter
 		ThreadCPUEventView event_scope = event;
 		if (event_scope.thread_id == game_thread_id)
 		{
-			auto result = event_scope.FindNextEvent({ tick_event_id.data(), tick_event_id.size() });
-			if (result)
+			auto current_time_range = event_scope.GetTimeRange();
+			if (current_time_range)
 			{
-				// Only a stack tree whose FindNextEvent finds the tick event is a frame. Every frame is counted
-				// here, and the longest ones are kept sorted, so the sorting starts while the trace is analyzed.
-				auto current_time_range = *event_scope.GetTimeRange();
-				DurationSec duration = current_time_range.Size();
+				// Every stack tree of the game thread is a frame. Every frame is counted here, and the longest ones
+				// are kept sorted, so the sorting starts while the trace is analyzed.
+				DurationSec duration = current_time_range->Size();
 
 				if (total_count == 0)
 				{
-					total_range = current_time_range;
+					total_range = *current_time_range;
 				}
 				else {
 					total_range = Potato::Misc::IndexSpan<DurationSec>{
-						std::min(total_range.Begin(), current_time_range.Begin()),
-						std::max(total_range.End(), current_time_range.End())
+						std::min(total_range.Begin(), current_time_range->Begin()),
+						std::max(total_range.End(), current_time_range->End())
 					};
 				}
 
@@ -127,13 +116,13 @@ namespace UEBabyPram::InsightFilter
 					context_switch_statis = context_switch_statis_list.Add(
 						context_switch_event_list,
 						game_thread_system_id,
-						current_time_range,
+						*current_time_range,
 						&shared_resource
 					);
 				}
 				if (csv_path)
 				{
-					frame_summaries.push_back(FrameSummary{ current_time_range, duration, context_switch_statis });
+					frame_summaries.push_back(FrameSummary{ *current_time_range, duration, context_switch_statis });
 				}
 
 				if (max_record_frame == 0)
@@ -152,7 +141,8 @@ namespace UEBabyPram::InsightFilter
 				FrameRecord record{ event_scope, &resource };
 				record.frame_index = total_count;
 				record.duration = duration;
-				record.time_range = current_time_range;
+				record.time_range = *current_time_range;
+				record.top_event_id = event_scope.GetTopEvent();
 				record.context_switch_statis = std::move(context_switch_statis);
 
 				// The frames are buffered and the buffer is only sorted when it carries more than max_record_frame plus
@@ -603,10 +593,12 @@ namespace UEBabyPram::InsightFilter
 
 			DisplayTimePoint start_duration{ range.Begin() };
 			DisplayTimePoint end_duration{ range.End() };
+			auto top_event_name = events_manager.GetEventSpec(ite.top_event_id).name_view;
 
-			OutputLog<L"    {:<4}- E:<{:.2f}ms>, ENCS:<{:.2f}ms>, TR: [{}, {}];">(
+			OutputLog<L"    {:<4}- Root:<{:}>, E:<{:.2f}ms>, ENCS:<{:.2f}ms>, TR: [{}, {}];">(
 				printer,
 				count,
+				top_event_name,
 				std::chrono::duration_cast<
 					std::chrono::duration<double, std::milli>
 				>(ite.duration).count(),

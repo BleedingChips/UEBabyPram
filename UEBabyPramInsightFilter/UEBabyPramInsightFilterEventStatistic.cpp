@@ -185,11 +185,6 @@ namespace UEBabyPram::InsightFilter
 			event_names.try_emplace(id, events_manager.GetEventSpec(id).name_view);
 		}
 
-		// The frame which an event begins is only recorded in the detailed mode, see OnThreadDiscovered.
-		if (detailed)
-		{
-			game_frame_recoder.RecordEvent(id, event_name);
-		}
 	}
 
 	void EventStatisticParser::OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name)
@@ -214,11 +209,6 @@ namespace UEBabyPram::InsightFilter
 			event_names.try_emplace(id, events_manager.GetEventSpec(id).name_view);
 		}
 
-		// The frame which an event begins is only recorded in the detailed mode, see OnThreadDiscovered.
-		if (detailed)
-		{
-			game_frame_recoder.RecordEvent(id, event_name);
-		}
 	}
 
 	bool EventStatisticParser::IsParserRequired(ParserRequireFlag flag) const

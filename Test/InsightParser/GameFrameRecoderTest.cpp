@@ -66,7 +66,6 @@ int main()
 	config.max_cache_block_count = 10;
 	GameFrameRecoder recoder{ config };
 	recoder.RecordThread(ThreadID{ 1 }, ThreadSystemID{ 10 }, "GameThread");
-	recoder.RecordEvent(EventID{ 100 }, std::u8string_view{ u8"Frame" });
 
 	ThreadSystemID const game_thread{ 10 };
 

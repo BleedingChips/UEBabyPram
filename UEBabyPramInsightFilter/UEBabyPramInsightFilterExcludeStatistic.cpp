@@ -64,7 +64,11 @@ namespace UEBabyPram::InsightFilter
 		, event_statistics(&resource)
 		, report_order(&resource)
 		, top_count(in_config.top_count)
+		, top_occurrence_count(in_config.top_occurrence_count)
 	{
+		auto queries = query_mapping.GetQueries();
+		count_all_events = !queries.empty() && queries.front().node.IsAny();
+
 		// The statistics of a shard are allocated from the shared pool, because the task which records them runs
 		// beside the parse thread.
 		for (auto& statistics : shard_statistics)
@@ -145,11 +149,16 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		EventStatistic& statistic = statistics[found->second];
-		++statistic.count;
+		std::size_t const new_count = statistic.count + 1;
+		long double const value = exclude_time.count();
+		long double const delta = value - statistic.running_exclude_mean;
+		statistic.running_exclude_mean += delta / static_cast<long double>(new_count);
+		statistic.running_exclude_m2 += delta * (value - statistic.running_exclude_mean);
+		statistic.count = new_count;
 		statistic.total_exclude_time += exclude_time;
-		statistic.exclude_times.push_back(exclude_time);
+		InsertTopExcludeOccurrence(statistic, exclude_time, time_range);
 
-		if (statistic.count == 1 || exclude_time > statistic.max_exclude_time)
+		if (new_count == 1 || exclude_time > statistic.max_exclude_time)
 		{
 			statistic.max_exclude_time = exclude_time;
 			statistic.max_time_range = time_range;
@@ -157,9 +166,48 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
+	void ExcludeStatisticParser::InsertTopExcludeOccurrence(
+		EventStatistic& statistic,
+		DurationSec exclude_time,
+		Potato::Misc::IndexSpan<DurationSec> time_range
+	)
+	{
+		if (top_occurrence_count == 0)
+		{
+			return;
+		}
+
+		auto const is_before = [](EventStatistic::TopExcludeOccurrence const& left, EventStatistic::TopExcludeOccurrence const& right) {
+			if (left.exclude_time != right.exclude_time)
+			{
+				return left.exclude_time > right.exclude_time;
+			}
+			if (left.time_range.Begin() != right.time_range.Begin())
+			{
+				return left.time_range.Begin() < right.time_range.Begin();
+			}
+			return left.time_range.End() < right.time_range.End();
+		};
+
+		EventStatistic::TopExcludeOccurrence const occurrence{ exclude_time, time_range };
+		auto& occurrences = statistic.top_occurrences;
+		if (occurrences.size() >= top_occurrence_count && !is_before(occurrence, occurrences.back()))
+		{
+			return;
+		}
+
+		auto position = std::lower_bound(occurrences.begin(), occurrences.end(), occurrence, is_before);
+		occurrences.insert(position, occurrence);
+		if (occurrences.size() > top_occurrence_count)
+		{
+			occurrences.pop_back();
+		}
+	}
+
 	void ExcludeStatisticParser::OnTaskContext(Potato::Task::Context& context)
 	{
 		task_context = &context;
+		stop_recording.store(false, std::memory_order_release);
 
 		// The analysis of every tree runs on the tasks of the queue, which are the shards of the statistics.
 		tree_queue.Start(context, [this](ThreadCPUEventView stored_scope, std::size_t slot)
@@ -168,6 +216,29 @@ namespace UEBabyPram::InsightFilter
 		});
 
 		analysis_task_count = tree_queue.GetTaskCount();
+		recording_task_count = analysis_task_count;
+		running_recording_task_count.store(recording_task_count, std::memory_order_release);
+
+		recording_nodes.clear();
+		recording_nodes.reserve(recording_task_count);
+		for (std::size_t task_index = 0; task_index < recording_task_count; ++task_index)
+		{
+			bool const is_primary = task_index == 0;
+			recording_nodes.push_back(context.CreateLambdaNodeWithSelf(
+				[this, task_index, is_primary](Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self) mutable
+				{
+					AsyncRecordingFunction(task_index, is_primary, context, param, self);
+				}
+			));
+		}
+
+		for (auto& node : recording_nodes)
+		{
+			if (!node || !context.Commit(*node))
+			{
+				RetireRecordingTask();
+			}
+		}
 	}
 
 	void ExcludeStatisticParser::AnalyzeStoredTree(ThreadCPUEventView event_scope, std::size_t slot)
@@ -203,16 +274,24 @@ namespace UEBabyPram::InsightFilter
 		constexpr std::size_t matched_record_batch_threshold = 1024;
 		auto record_matched = [&]()
 		{
+			if (matched_occurrences.empty())
+			{
+				return;
+			}
+
+			OccurrenceStorage storage = TakeReusedOccurrenceStorage();
+			storage.occurrences.clear();
+			storage.occurrences.reserve(matched_occurrences.size());
 			for (auto const& occurrence : matched_occurrences)
 			{
-				RecordOccurrence(
-					slot,
+				storage.occurrences.push_back(ExcludeOccurrence{
 					occurrence.event_view.event_id.id,
 					occurrence.event_view.time_range,
 					occurrence.exclude_time
-				);
+				});
 			}
 			matched_occurrences.clear();
+			PushOccurrenceStorage(std::move(storage));
 		};
 
 		// The stack of the query walk is sized for this tree and reused for the next one.
@@ -221,6 +300,16 @@ namespace UEBabyPram::InsightFilter
 		{
 			// The walk only reads the query system, which guards its ids internally.
 			query_mapping.ForEachMatchedEvent(event_scope, scratch.find_stack, [&](EventQueryMapping::EventMatch const& match) {
+			if (count_all_events)
+			{
+				matched_occurrences.push_back(AnalysisScratch::MatchedOccurrence{ match.event_view, match.exclude_time });
+				if (matched_occurrences.size() >= matched_record_batch_threshold)
+				{
+					record_matched();
+				}
+				return;
+			}
+
 			if (match.is_merged)
 			{
 				while (
@@ -284,6 +373,113 @@ namespace UEBabyPram::InsightFilter
 		record_matched();
 	}
 
+	ExcludeStatisticParser::OccurrenceStorage ExcludeStatisticParser::TakeReusedOccurrenceStorage()
+	{
+		std::lock_guard lock(occurrence_mutex);
+		if (reused_occurrence_storage.empty())
+		{
+			return {};
+		}
+
+		OccurrenceStorage storage = std::move(reused_occurrence_storage.back());
+		reused_occurrence_storage.pop_back();
+		return storage;
+	}
+
+	void ExcludeStatisticParser::PushOccurrenceStorage(OccurrenceStorage&& storage)
+	{
+		std::size_t const max_pending_count = 6 * recording_task_count;
+		for (;;)
+		{
+			while (
+				pending_occurrence_count.load(std::memory_order_acquire) >= max_pending_count
+				&& running_recording_task_count.load(std::memory_order_acquire) != 0
+				)
+			{
+				CpuPause();
+			}
+
+			std::lock_guard lock(occurrence_mutex);
+			if (
+				pending_occurrence_storage.size() < max_pending_count
+				|| running_recording_task_count.load(std::memory_order_acquire) == 0
+				)
+			{
+				pending_occurrence_storage.push_back(std::move(storage));
+				pending_occurrence_count.store(pending_occurrence_storage.size(), std::memory_order_release);
+				return;
+			}
+		}
+	}
+
+	void ExcludeStatisticParser::AsyncRecordingFunction(
+		std::size_t task_index,
+		bool is_primary,
+		Potato::Task::Context& context,
+		Potato::Task::Node::Parameter& param,
+		Potato::Task::Node& self
+	)
+	{
+		bool has_recorded = false;
+		for (;;)
+		{
+			OccurrenceStorage storage;
+			{
+				std::lock_guard lock(occurrence_mutex);
+				if (pending_occurrence_storage.empty())
+				{
+					break;
+				}
+
+				storage = std::move(pending_occurrence_storage.front());
+				pending_occurrence_storage.pop_front();
+				pending_occurrence_count.store(pending_occurrence_storage.size(), std::memory_order_release);
+			}
+
+			for (auto const& occurrence : storage.occurrences)
+			{
+				RecordOccurrence(
+					task_index,
+					occurrence.event_id,
+					occurrence.time_range,
+					occurrence.exclude_time
+				);
+			}
+
+			{
+				std::lock_guard lock(occurrence_mutex);
+				reused_occurrence_storage.push_back(std::move(storage));
+			}
+			has_recorded = true;
+		}
+
+		if (stop_recording.load(std::memory_order_acquire))
+		{
+			RetireRecordingTask();
+			return;
+		}
+
+		if (is_primary && has_recorded)
+		{
+			param.trigger_time.reset();
+		}
+		else {
+			param.trigger_time = Potato::Task::TimeT::now() + std::chrono::microseconds{
+				is_primary ? 1 : 10
+			};
+		}
+
+		if (!context.Commit(self, param))
+		{
+			RetireRecordingTask();
+		}
+	}
+
+	void ExcludeStatisticParser::RetireRecordingTask()
+	{
+		running_recording_task_count.fetch_sub(1);
+	}
+
 	void ExcludeStatisticParser::OnCPUStackTree(ThreadCPUEvent& event)
 	{
 		// The parse thread only tests the thread and the time of the query, then moves the tree into the queue, so a
@@ -339,23 +535,8 @@ namespace UEBabyPram::InsightFilter
 			statistic.total_exclude_time.count() / static_cast<double>(statistic.count)
 		};
 
-		std::sort(statistic.exclude_times.begin(), statistic.exclude_times.end());
-		std::size_t middle = statistic.exclude_times.size() / 2;
-		statistic.median_exclude_time = statistic.exclude_times.size() % 2 == 0
-			? DurationSec{
-				(statistic.exclude_times[middle - 1].count() + statistic.exclude_times[middle].count()) / 2.0
-			}
-			: statistic.exclude_times[middle];
-
-		long double squared_deviation = 0.0L;
-		for (DurationSec exclude_time : statistic.exclude_times)
-		{
-			long double difference = static_cast<long double>(exclude_time.count() - statistic.mean_exclude_time.count());
-			squared_deviation += difference * difference;
-		}
-
 		statistic.standard_deviation = DurationSec{
-			std::sqrt(static_cast<double>(squared_deviation / static_cast<long double>(statistic.count)))
+			std::sqrt(static_cast<double>(statistic.running_exclude_m2 / static_cast<long double>(statistic.count)))
 		};
 	}
 
@@ -363,14 +544,41 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The tasks of the analysis drain the trees which are still queued and stop, and this thread waits for them.
 		tree_queue.StopAndWait();
+		stop_recording.store(true, std::memory_order_release);
+		while (running_recording_task_count.load(std::memory_order_acquire) != 0)
+		{
+			std::this_thread::yield();
+		}
+
+		// A task which the context stopped before it drained the occurrence queue leaves its storages here; record
+		// them on this thread so no occurrence is lost.
+		for (;;)
+		{
+			OccurrenceStorage storage;
+			{
+				std::lock_guard lock(occurrence_mutex);
+				if (pending_occurrence_storage.empty())
+				{
+					break;
+				}
+				storage = std::move(pending_occurrence_storage.front());
+				pending_occurrence_storage.pop_front();
+				pending_occurrence_count.store(pending_occurrence_storage.size(), std::memory_order_release);
+			}
+
+			for (auto const& occurrence : storage.occurrences)
+			{
+				RecordOccurrence(0, occurrence.event_id, occurrence.time_range, occurrence.exclude_time);
+			}
+		}
 
 		// The names of the events are resolved here, when the whole trace is analyzed and the table of the names is
 		// complete, so the result does not depend on the order in which the names were discovered. The statistics of
 		// the ids are merged by name: the same name may be carried by several ids, and the trees of a name may be
-		// analyzed by several tasks, so the counts and the samples of the name are combined here. The report is ordered
+		// analyzed by several tasks, so the counts and the statistics of the name are combined here. The report is ordered
 		// by the highest Exclude Time and by the name, so its order does not depend on the task which recorded it.
 		std::unordered_map<std::u8string, std::size_t> merged_indices;
-		for (std::size_t slot = 0; slot < analysis_task_count; ++slot)
+		for (std::size_t slot = 0; slot < recording_task_count; ++slot)
 		{
 			for (auto const& [event_id, statistic_index] : shard_indices[slot])
 			{
@@ -394,13 +602,30 @@ namespace UEBabyPram::InsightFilter
 				}
 
 				EventStatistic& merged = event_statistics[found->second];
+				if (statistic.count != 0)
+				{
+					if (merged.count == 0)
+					{
+						merged.running_exclude_mean = statistic.running_exclude_mean;
+						merged.running_exclude_m2 = statistic.running_exclude_m2;
+					}
+					else {
+						long double const merged_count = static_cast<long double>(merged.count);
+						long double const source_count = static_cast<long double>(statistic.count);
+						long double const total_count = merged_count + source_count;
+						long double const delta = statistic.running_exclude_mean - merged.running_exclude_mean;
+						merged.running_exclude_mean += delta * source_count / total_count;
+						merged.running_exclude_m2 += statistic.running_exclude_m2
+							+ delta * delta * merged_count * source_count / total_count;
+					}
+					for (auto const& occurrence : statistic.top_occurrences)
+					{
+						InsertTopExcludeOccurrence(merged, occurrence.exclude_time, occurrence.time_range);
+					}
+				}
+
 				merged.count += statistic.count;
 				merged.total_exclude_time += statistic.total_exclude_time;
-				merged.exclude_times.insert(
-					merged.exclude_times.end(),
-					statistic.exclude_times.begin(),
-					statistic.exclude_times.end()
-				);
 
 				// The occurrence which is reported is the first one which carries the highest Exclude Time, so the
 				// merged statistic only takes the occurrence of the slot when it is strictly higher.
@@ -419,7 +644,7 @@ namespace UEBabyPram::InsightFilter
 		// The statistics are independent of each other, so they are built by the tasks of the context.
 		RunParallelChunks(
 			task_context,
-			analysis_task_count,
+			recording_task_count,
 			event_statistics.size(),
 			[this](std::size_t begin, std::size_t end)
 			{
@@ -489,10 +714,9 @@ namespace UEBabyPram::InsightFilter
 			));
 
 			PrintReportLine(printer, std::format(
-				L"        Count:<{}>, Mean Exclude:<{}>, Median Exclude:<{}>, StdDev Exclude:<{}>",
+				L"        Count:<{}>, Mean Exclude:<{}>, StdDev Exclude:<{}>",
 				statistic.count,
 				FormatMilliseconds(statistic.mean_exclude_time),
-				FormatMilliseconds(statistic.median_exclude_time),
 				FormatMilliseconds(statistic.standard_deviation)
 			));
 		}

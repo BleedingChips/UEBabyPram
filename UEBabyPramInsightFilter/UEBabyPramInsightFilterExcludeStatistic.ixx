@@ -31,6 +31,8 @@ export namespace UEBabyPram::InsightFilter
 			EventQuery query;
 			// How many event names the report lists, 0 for no limit, the default is 50.
 			std::size_t top_count = 50;
+			// How many occurrences of one event keep the highest Exclude Time values and their time ranges.
+			std::size_t top_occurrence_count = 5;
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 		};
 
@@ -40,14 +42,22 @@ export namespace UEBabyPram::InsightFilter
 		{
 			explicit EventStatistic(std::pmr::memory_resource* resource)
 				: name(resource)
-				, exclude_times(resource) {}
+				, top_occurrences(resource) {}
+
+			struct TopExcludeOccurrence
+			{
+				DurationSec exclude_time = DurationSec::zero();
+				Potato::Misc::IndexSpan<DurationSec> time_range;
+			};
 
 			std::pmr::u8string name;
 			std::size_t count = 0;
 			DurationSec total_exclude_time = DurationSec::zero();
-			// The Exclude Time of every occurrence, it is sorted in AllAnalyzeDone() for the median and the standard
-			// deviation.
-			std::pmr::vector<DurationSec> exclude_times;
+			// The incremental mean and sum of squared deviations of the Exclude Time of every occurrence.
+			long double running_exclude_mean = 0.0L;
+			long double running_exclude_m2 = 0.0L;
+			// The highest Exclude Time occurrences, ordered from the highest Exclude Time to the lowest.
+			std::pmr::vector<TopExcludeOccurrence> top_occurrences;
 			// The occurrence which carries the highest Exclude Time of the name: its Exclude Time, its time range and
 			// its duration.
 			DurationSec max_exclude_time = DurationSec::zero();
@@ -55,7 +65,6 @@ export namespace UEBabyPram::InsightFilter
 			DurationSec max_duration = DurationSec::zero();
 			// The statistics of the Exclude Time of every occurrence of the name.
 			DurationSec mean_exclude_time = DurationSec::zero();
-			DurationSec median_exclude_time = DurationSec::zero();
 			DurationSec standard_deviation = DurationSec::zero();
 		};
 
@@ -111,11 +120,28 @@ export namespace UEBabyPram::InsightFilter
 		// The analysis of one stored tree, which runs on one of the tasks: the matches are collapsed into the
 		// occurrences which are counted, and every occurrence is recorded into the slot of the task.
 		void AnalyzeStoredTree(ThreadCPUEventView event_scope, std::size_t slot);
+		// One occurrence which a matching task hands to the recording tasks.
+		struct ExcludeOccurrence
+		{
+			std::size_t event_id = 0;
+			Potato::Misc::IndexSpan<DurationSec> time_range;
+			DurationSec exclude_time = DurationSec::zero();
+		};
+		struct OccurrenceStorage
+		{
+			std::vector<ExcludeOccurrence> occurrences;
+		};
+		OccurrenceStorage TakeReusedOccurrenceStorage();
+		void PushOccurrenceStorage(OccurrenceStorage&& storage);
+		void AsyncRecordingFunction(std::size_t task_index, bool is_primary, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		void RetireRecordingTask();
 		// Add one occurrence to the statistic of its event id, and replace the highest occurrence of the id when this
 		// one carries a higher Exclude Time. The name of the id is resolved when the analysis is done (see
 		// AllAnalyzeDone), so the analysis of a tree does not depend on the order of the discovery of the names.
 		void RecordOccurrence(std::size_t slot, std::size_t event_id, Potato::Misc::IndexSpan<DurationSec> time_range, DurationSec exclude_time);
-		// Build the mean, the median and the standard deviation of one statistic, and the order of the report.
+		// Keep the highest top_occurrence_count Exclude Time occurrences of one statistic.
+		void InsertTopExcludeOccurrence(EventStatistic& statistic, DurationSec exclude_time, Potato::Misc::IndexSpan<DurationSec> time_range);
+		// Build the mean and the standard deviation of one statistic, and the order of the report.
 		void BuildStatistic(EventStatistic& statistic);
 
 		// The parse thread and the async tasks share the upstream resource through the synchronized shared_resource,
@@ -135,6 +161,17 @@ export namespace UEBabyPram::InsightFilter
 		// The queue of the stored trees and the tasks which analyze them, and the scratch of every task slot.
 		AsyncTreeQueue tree_queue;
 		std::array<AnalysisScratch, max_analysis_task_count> analysis_scratches;
+
+		// The matching tasks hand completed occurrence storages to the dedicated recording tasks through this
+		// bounded queue, and the recording tasks return the empty storages for reuse.
+		std::mutex occurrence_mutex;
+		std::deque<OccurrenceStorage> pending_occurrence_storage;
+		std::deque<OccurrenceStorage> reused_occurrence_storage;
+		alignas(64) std::atomic<std::size_t> pending_occurrence_count{ 0 };
+		std::size_t recording_task_count = 1;
+		std::atomic<std::size_t> running_recording_task_count{ 0 };
+		std::atomic_bool stop_recording{ true };
+		std::vector<Potato::Task::Node::Ptr> recording_nodes;
 
 		// The context which the archive of the statistics is committed to, and the count of the tasks of the analysis.
 		Potato::Task::Context* task_context = nullptr;
@@ -157,5 +194,9 @@ export namespace UEBabyPram::InsightFilter
 		// The event names ordered by the highest Exclude Time, the order is built in AllAnalyzeDone().
 		std::pmr::vector<std::size_t> report_order;
 		std::size_t top_count = 50;
+		std::size_t top_occurrence_count = 5;
+		// Whether the query matches every event, in which case every match is counted without collapsing same-id
+		// nested matches.
+		bool count_all_events = false;
 	};
 }

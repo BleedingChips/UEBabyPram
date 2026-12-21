@@ -78,6 +78,8 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t frame_index = 0;
 			DurationSec duration = DurationSec::zero();
 			Potato::Misc::IndexSpan<DurationSec> time_range;
+			// The highest parent node of the frame, which is the root event of its stack tree.
+			EventID top_event_id;
 			// The entry which carries the context switch statistic of the frame, so the frame reads the time
 			// which the game thread spent out of the CPU inside the frame.
 			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
@@ -124,7 +126,6 @@ export namespace UEBabyPram::InsightFilter
 		std::size_t total_count = 0;
 		ThreadID game_thread_id;
 		ThreadSystemID game_thread_system_id;
-		std::vector<EventID> tick_event_id;
 
 		struct CrossFrameEventRecord
 		{

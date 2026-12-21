@@ -33,6 +33,8 @@ namespace UEBabyPram::InsightFilter
 		// The version of the tool, which -v --version reports. It is kept in the command line of this tool only, so the
 		// log filter carries its own version and a new version of one tool never rebuilds the other one.
 		constexpr std::string_view version = "1.5";
+		// The asset loading parser is temporarily not reachable from the command line.
+		constexpr bool enable_asset_loading = false;
 
 		void PrintGeneralHelp()
 		{
@@ -96,8 +98,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       The event names whose highest Exclude Time is the largest, -xt limits how many names are
       printed. The Exclude Time of an occurrence is its duration without the time of its children.
       Every occurrence of a name is counted, and the row reports the highest Exclude Time with the
-      time range and the duration of that occurrence, and the count, the mean, the median and the
-      standard deviation of the Exclude Time of every occurrence of the name.
+      time range and the duration of that occurrence, and the count, the mean and the standard
+      deviation of the Exclude Time of every occurrence of the name.
 
   -ed, --event_detail <query>
       The matched events with their subtree, the events which only complete the P or the C
@@ -913,6 +915,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			}
 			else if (argv_string == "-al" || argv_string == "--asset_loading")
 			{
+				if constexpr (!enable_asset_loading)
+				{
+					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-al --asset_loading is temporarily disabled, use -h for detailed help">();
+					return -1;
+				}
 				asset_loading = true;
 			}
 			else if (argv_string == "-xt" || argv_string == "--exclude_top_count")

@@ -10,65 +10,6 @@ import Potato;
 
 namespace UEBabyPram::InsightParser
 {
-	bool GameFrameRecoder::RecordEvent(EventID id, std::wstring_view event_name)
-	{
-		if (!id)
-		{
-			return false;
-		}
-
-		// The names are written into the recorder, so only the two of them are accepted.
-		if (event_name == L"FEngineLoop::Tick")
-		{
-			if (std::find(tick_event_ids.begin(), tick_event_ids.end(), id) == tick_event_ids.end())
-			{
-				tick_event_ids.push_back(id);
-			}
-			return true;
-		}
-
-		if (event_name == L"Frame")
-		{
-			if (std::find(frame_event_ids.begin(), frame_event_ids.end(), id) == frame_event_ids.end())
-			{
-				frame_event_ids.push_back(id);
-			}
-			return true;
-		}
-
-		return false;
-	}
-
-	bool GameFrameRecoder::RecordEvent(EventID id, std::u8string_view event_name)
-	{
-		if (!id)
-		{
-			return false;
-		}
-
-		// The name of the event of the CPU scope logger is UTF-8, so it is compared with the watched names without
-		// any conversion.
-		if (event_name == tick_event_name)
-		{
-			if (std::find(tick_event_ids.begin(), tick_event_ids.end(), id) == tick_event_ids.end())
-			{
-				tick_event_ids.push_back(id);
-			}
-			return true;
-		}
-
-		if (event_name == frame_event_name)
-		{
-			if (std::find(frame_event_ids.begin(), frame_event_ids.end(), id) == frame_event_ids.end())
-			{
-				frame_event_ids.push_back(id);
-			}
-			return true;
-		}
-
-		return false;
-	}
-
 	bool GameFrameRecoder::RecordThread(ThreadID id, ThreadSystemID system_id, std::string_view thread_name)
 	{
 		// The thread which the frames are recorded on is written into the recorder, so no other thread is accepted.
@@ -80,33 +21,6 @@ namespace UEBabyPram::InsightParser
 		game_thread_id = id;
 		game_thread_system_id = system_id;
 		return true;
-	}
-
-	bool GameFrameRecoder::IsTickEvent(EventID id) const
-	{
-		return id && std::find(tick_event_ids.begin(), tick_event_ids.end(), id) != tick_event_ids.end();
-	}
-
-	bool GameFrameRecoder::IsFrameEvent(EventID id) const
-	{
-		return id && std::find(frame_event_ids.begin(), frame_event_ids.end(), id) != frame_event_ids.end();
-	}
-
-	bool GameFrameRecoder::IsFrameBeginningEvent(EventID id) const
-	{
-		return IsTickEvent(id) || IsFrameEvent(id);
-	}
-
-	bool GameFrameRecoder::IsFrameBeginningEvent(ThreadCPUEventView event_scope) const
-	{
-		// The stack tree begins with the event which begins the frame, and the other stack trees of the thread are
-		// the trees of the events which are not a frame.
-		if (event_scope.view.empty())
-		{
-			return false;
-		}
-
-		return IsFrameBeginningEvent(event_scope.view.front().event_id);
 	}
 
 	bool GameFrameRecoder::IsGameThread(ThreadID id) const
@@ -146,8 +60,14 @@ namespace UEBabyPram::InsightParser
 		blocks.clear();
 
 		// The query area keeps the recent blocks: the earliest block is dropped only while the count
-		// is over the limit and the retained blocks cover more than the minimum span.
-		while (thread.query_blocks.size() > max_query_block_count && thread.query_blocks.size() > 1)
+		// is over the limit and the retained blocks cover more than the minimum span. A single write
+		// operation removes at most two blocks for the thread.
+		std::size_t removed_block_count = 0;
+		while (
+			thread.query_blocks.size() > max_query_block_count
+			&& thread.query_blocks.size() > 1
+			&& removed_block_count < 2
+			)
 		{
 			auto const retained_span = thread.query_blocks.back()->time_range.End()
 				- thread.query_blocks.front()->time_range.Begin();
@@ -157,6 +77,7 @@ namespace UEBabyPram::InsightParser
 			}
 
 			thread.query_blocks.erase(thread.query_blocks.begin());
+			removed_block_count += 1;
 		}
 
 		thread.has_time_range = !thread.query_blocks.empty();
@@ -379,8 +300,8 @@ namespace UEBabyPram::InsightParser
 
 	std::size_t GameFrameRecoder::OnCPUStackTree(ThreadCPUEventView event_scope)
 	{
-		// The frame is a stack tree of the game thread only, and it begins with one of the watched events.
-		if (!IsGameThread(event_scope.thread_id) || !IsFrameBeginningEvent(event_scope))
+		// Every stack tree of the game thread is a frame.
+		if (!IsGameThread(event_scope.thread_id))
 		{
 			return 0;
 		}
