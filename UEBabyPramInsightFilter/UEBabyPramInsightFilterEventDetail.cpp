@@ -25,6 +25,7 @@ namespace UEBabyPram::InsightFilter
 		, min_view_duration(DurationSec::zero())
 		, max_node_count(config.max_node_count)
 		, max_depth(config.max_depth)
+		, filter_matched_events(config.filter_matched_events)
 	{
 		// The query is built and checked by the creator of the config, so the parser only takes the one
 		// which is ready to be analyzed.
@@ -213,6 +214,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			ThreadCPUEventView::EventView view;
 			std::vector<std::size_t> children;
+			bool is_ellipsis = false;
 		};
 
 		// A time which is smaller than one nanosecond is treated as zero.
@@ -264,43 +266,11 @@ namespace UEBabyPram::InsightFilter
 				return ThreadCPUEventView::ContextSwitchStatis{ result.statis.removed_context_switch_time, result.statis.switch_count };
 			};
 
-			// Print one reported tree: the events are in the order of the call, and the depth of an event is
-			// its level in the report. The reported events are not always the events of the stack tree: when
-			// the query captures the events, the ancestors which it did not capture are left out, so the
-			// depth of a reported event is compressed into the levels which are reported.
-			auto print_event_tree = [&](std::span<ThreadCPUEventView::EventView const> reported_events)
+			// Print a tree of nodes which are already in the reporting order. A node which is not an ellipsis is
+			// printed with its data, and an ellipsis node is printed as '...' and may carry the printed descendants
+			// which were separated from their printed parent by hidden nodes.
+			auto print_nodes = [&](std::vector<PrintNode> const& nodes, std::vector<std::size_t> const& roots)
 			{
-				if (reported_events.empty())
-				{
-					return;
-				}
-
-				// The tree is built from the reported events: the events are in the call order, so every
-				// event is a child of the event which is above it.
-				std::vector<PrintNode> nodes;
-				std::vector<std::size_t> roots;
-				std::vector<std::size_t> node_stack;
-				for (auto const& current : reported_events)
-				{
-					std::size_t node_index = nodes.size();
-					nodes.push_back(PrintNode{ current, {} });
-
-					while (!node_stack.empty() && nodes[node_stack.back()].view.depth >= current.depth)
-					{
-						node_stack.pop_back();
-					}
-
-					if (node_stack.empty())
-					{
-						roots.push_back(node_index);
-					}
-					else {
-						nodes[node_stack.back()].children.push_back(node_index);
-					}
-
-					node_stack.push_back(node_index);
-				}
-
 				// The tree is printed with box drawing characters. The exclude time of an event is the time
 				// which it consumed outside of its children, and the context switch time of the exclude time
 				// is the part of it which the thread spent off the CPU, it is only printed when it is not
@@ -330,7 +300,7 @@ namespace UEBabyPram::InsightFilter
 						if (!is_node_count_marked)
 						{
 							is_node_count_marked = true;
-							OutputLog<L"        {}...">(printer, line_prefix);
+							OutputLog<L"        {}... (Node Count Limit)">(printer, line_prefix);
 						}
 						return;
 					}
@@ -347,46 +317,52 @@ namespace UEBabyPram::InsightFilter
 						if (!is_ellipsis_printed[level])
 						{
 							is_ellipsis_printed[level] = true;
-							OutputLog<L"        {}...">(printer, line_prefix);
+							OutputLog<L"        {}... (Depth Limit)">(printer, line_prefix);
 						}
 						return;
 					}
 
 					is_ellipsis_printed[level] = false;
-					++printed_node_count;
-					std::u8string_view event_name = events_manager.GetEventSpec(node.view.event_id).name_view;
-
-					// The exclude time is the one of the event in the whole stack tree, so it excludes every
-					// child of the event, including the children which are not reported; the time of such a
-					// child is not a part of the report.
-					auto exclude_time = event_scope.GetExcludeTime(node.view, context_switch_provider);
-					DurationSec exclude = exclude_time ? exclude_time->active_time : DurationSec::zero();
-					DurationSec exclude_without_context_switch = exclude_time ? exclude_time->active_time_without_context_switch : exclude;
-					DurationSec context_switch_time = exclude - exclude_without_context_switch;
-
-					if (context_switch_time.count() > context_switch_epsilon)
+					if (node.is_ellipsis)
 					{
-						OutputLog<L"        {}<{}>, TR:<[{}, {}]>, D:<{:.3f}ms>, E:<{:.3f}ms>, CS:<{:.3f}ms>">(
-							printer,
-							line_prefix,
-							event_name,
-							DisplayTimePoint{ node.view.time_range.Begin() },
-							DisplayTimePoint{ node.view.time_range.End() },
-							node.view.time_range.Size().count() * 1000.0,
-							exclude.count() * 1000.0,
-							context_switch_time.count() * 1000.0
-						);
+						OutputLog<L"        {}... (Not Matched)">(printer, line_prefix);
 					}
 					else {
-						OutputLog<L"        {}<{}>, TR:<[{}, {}]>, D:<{:.3f}ms>, E:<{:.3f}ms>">(
-							printer,
-							line_prefix,
-							event_name,
-							DisplayTimePoint{ node.view.time_range.Begin() },
-							DisplayTimePoint{ node.view.time_range.End() },
-							node.view.time_range.Size().count() * 1000.0,
-							exclude.count() * 1000.0
-						);
+						++printed_node_count;
+						std::u8string_view event_name = events_manager.GetEventSpec(node.view.event_id).name_view;
+
+						// The exclude time is the one of the event in the whole stack tree, so it excludes every
+						// child of the event, including the children which are not reported; the time of such a
+						// child is not a part of the report.
+						auto exclude_time = event_scope.GetExcludeTime(node.view, context_switch_provider);
+						DurationSec exclude = exclude_time ? exclude_time->active_time : DurationSec::zero();
+						DurationSec exclude_without_context_switch = exclude_time ? exclude_time->active_time_without_context_switch : exclude;
+						DurationSec context_switch_time = exclude - exclude_without_context_switch;
+
+						if (context_switch_time.count() > context_switch_epsilon)
+						{
+							OutputLog<L"        {}<{}>, TR:<[{}, {}]>, D:<{:.3f}ms>, E:<{:.3f}ms>, CS:<{:.3f}ms>">(
+								printer,
+								line_prefix,
+								event_name,
+								DisplayTimePoint{ node.view.time_range.Begin() },
+								DisplayTimePoint{ node.view.time_range.End() },
+								node.view.time_range.Size().count() * 1000.0,
+								exclude.count() * 1000.0,
+								context_switch_time.count() * 1000.0
+							);
+						}
+						else {
+							OutputLog<L"        {}<{}>, TR:<[{}, {}]>, D:<{:.3f}ms>, E:<{:.3f}ms>">(
+								printer,
+								line_prefix,
+								event_name,
+								DisplayTimePoint{ node.view.time_range.Begin() },
+								DisplayTimePoint{ node.view.time_range.End() },
+								node.view.time_range.Size().count() * 1000.0,
+								exclude.count() * 1000.0
+							);
+						}
 					}
 
 					std::wstring child_prefix = prefix;
@@ -408,6 +384,208 @@ namespace UEBabyPram::InsightFilter
 				}
 			};
 
+			// Print one reported tree: the events are in the order of the call, and the depth of an event is
+			// its level in the report. The reported events are not always the events of the stack tree: when
+			// the query captures the events, the ancestors which it did not capture are left out, so the
+			// depth of a reported event is compressed into the levels which are reported.
+			auto print_event_tree = [&](std::span<ThreadCPUEventView::EventView const> reported_events)
+			{
+				if (reported_events.empty())
+				{
+					return;
+				}
+
+				// The tree is built from the reported events: the events are in the call order, so every
+				// event is a child of the event which is above it.
+				std::vector<PrintNode> nodes;
+				std::vector<std::size_t> roots;
+				std::vector<std::size_t> node_stack;
+				for (auto const& current : reported_events)
+				{
+					std::size_t node_index = nodes.size();
+					nodes.push_back(PrintNode{ current, {}, false });
+
+					while (!node_stack.empty() && nodes[node_stack.back()].view.depth >= current.depth)
+					{
+						node_stack.pop_back();
+					}
+
+					if (node_stack.empty())
+					{
+						roots.push_back(node_index);
+					}
+					else {
+						nodes[node_stack.back()].children.push_back(node_index);
+					}
+
+					node_stack.push_back(node_index);
+				}
+
+				print_nodes(nodes, roots);
+			};
+
+			// Print the subtree of a matched event with only the events which the query matched. The hidden
+			// nodes are represented by ellipsis nodes: an ellipsis between a printed parent and its printed
+			// descendants represents the omitted path, and an ellipsis among the children of a printed node
+			// represents the omitted siblings at that position.
+			auto print_filtered_event_tree = [&](ThreadCPUEventView::EventView const& root, std::unordered_set<std::size_t> const& matched_begin_indices)
+			{
+				struct RawNode
+				{
+					ThreadCPUEventView::EventView view;
+					std::vector<std::size_t> children;
+					bool matched = false;
+					bool has_match = false;
+				};
+
+				std::vector<RawNode> raw_nodes;
+				std::vector<std::size_t> raw_roots;
+				std::vector<std::size_t> raw_stack;
+				auto add_raw_node = [&](ThreadCPUEventView::EventView const& view)
+				{
+					std::size_t node_index = raw_nodes.size();
+					raw_nodes.push_back(RawNode{ view, {}, false, false });
+
+					while (!raw_stack.empty() && raw_nodes[raw_stack.back()].view.depth >= view.depth)
+					{
+						raw_stack.pop_back();
+					}
+
+					if (raw_stack.empty())
+					{
+						raw_roots.push_back(node_index);
+					}
+					else {
+						raw_nodes[raw_stack.back()].children.push_back(node_index);
+					}
+
+					raw_stack.push_back(node_index);
+				};
+
+				add_raw_node(root);
+				std::size_t offset = root.index_range.Begin() + 1;
+				while (offset < root.index_range.End())
+				{
+					auto descendant = event_scope.FindNextEvent({}, { offset, root.index_range.End() });
+					if (!descendant)
+					{
+						break;
+					}
+
+					add_raw_node(descendant);
+					offset = descendant.index_range.Begin() + 1;
+				}
+
+				for (auto& node : raw_nodes)
+				{
+					node.matched = matched_begin_indices.contains(node.view.index_range.Begin());
+				}
+				for (std::size_t index = raw_nodes.size(); index > 0; --index)
+				{
+					auto& node = raw_nodes[index - 1];
+					node.has_match = node.matched;
+					for (auto child : node.children)
+					{
+						node.has_match = node.has_match || raw_nodes[child].has_match;
+					}
+				}
+
+				std::function<void(std::size_t, std::vector<std::size_t>&)> collect_nearest_matches =
+					[&](std::size_t raw_index, std::vector<std::size_t>& output)
+				{
+					for (auto child : raw_nodes[raw_index].children)
+					{
+						if (raw_nodes[child].matched)
+						{
+							output.push_back(child);
+						}
+						else if (raw_nodes[child].has_match)
+						{
+							collect_nearest_matches(child, output);
+						}
+					}
+				};
+
+				std::vector<PrintNode> filtered_nodes;
+				std::function<std::size_t(std::size_t)> build_visible_node = [&](std::size_t raw_index) -> std::size_t
+				{
+					std::size_t node_index = filtered_nodes.size();
+					PrintNode node;
+					node.view = raw_nodes[raw_index].view;
+					filtered_nodes.push_back(std::move(node));
+
+					auto const& raw_children = raw_nodes[raw_index].children;
+					for (std::size_t child_position = 0; child_position < raw_children.size();)
+					{
+						std::size_t const raw_child = raw_children[child_position];
+						if (raw_nodes[raw_child].matched)
+						{
+							std::size_t const child_node = build_visible_node(raw_child);
+							filtered_nodes[node_index].children.push_back(child_node);
+							++child_position;
+							continue;
+						}
+
+						// Consecutive hidden children form one ellipsis: it represents the omitted siblings, and
+						// when the omitted subtree carries matches, the nearest matched descendants are printed
+						// under that ellipsis so the omitted path between the two printed nodes is visible.
+						std::size_t const run_begin = child_position;
+						bool run_has_match = false;
+						while (child_position < raw_children.size() && !raw_nodes[raw_children[child_position]].matched)
+						{
+							run_has_match = run_has_match || raw_nodes[raw_children[child_position]].has_match;
+							++child_position;
+						}
+
+						std::size_t const ellipsis_index = filtered_nodes.size();
+						PrintNode ellipsis;
+						ellipsis.is_ellipsis = true;
+						filtered_nodes.push_back(std::move(ellipsis));
+
+						if (run_has_match)
+						{
+							std::vector<std::size_t> nearest_matches;
+							for (std::size_t position = run_begin; position < child_position; ++position)
+							{
+								std::size_t const raw_hidden = raw_children[position];
+								if (raw_nodes[raw_hidden].has_match)
+								{
+									collect_nearest_matches(raw_hidden, nearest_matches);
+								}
+							}
+
+							for (auto raw_match : nearest_matches)
+							{
+								filtered_nodes[ellipsis_index].children.push_back(build_visible_node(raw_match));
+							}
+						}
+
+						filtered_nodes[node_index].children.push_back(ellipsis_index);
+					}
+
+					return node_index;
+				};
+
+				std::size_t const root_node = build_visible_node(raw_roots.front());
+				std::vector<std::size_t> filtered_roots;
+				if (root.depth != 0)
+				{
+					// The matched root is nested inside hidden ancestors: the leading ellipsis represents the
+					// omitted parent path above it.
+					PrintNode ellipsis;
+					ellipsis.children.push_back(root_node);
+					ellipsis.is_ellipsis = true;
+					std::size_t const ellipsis_index = filtered_nodes.size();
+					filtered_nodes.push_back(std::move(ellipsis));
+					filtered_roots.push_back(ellipsis_index);
+				}
+				else {
+					filtered_roots.push_back(root_node);
+				}
+
+				print_nodes(filtered_nodes, filtered_roots);
+			};
+
 			// Every match of the chain element is one report: the matched event is reported with its whole subtree,
 			// and a match which is nested inside another match is already a part of the subtree of that outer match,
 			// so it is skipped below. The ancestors of the matched event are left out.
@@ -421,11 +599,18 @@ namespace UEBabyPram::InsightFilter
 			// The mapping reports the matches when they end, so the matches of a subtree are the tail of the buffer
 			// when the event which contains them is reported: the nested matches are already a part of the subtree of
 			// the outer match, so they are popped and only the outermost matches are reported, which is what keeps a
-			// broad element like '%' from creating one group per event.
+			// broad element like '%' from creating one group per event. The filtered report still needs the whole set
+			// of matched event ids, because it prints every matched event and not only its group root.
 			std::vector<ThreadCPUEventView::EventView> outermost_matches;
+			std::unordered_set<std::size_t> matched_begin_indices;
 			find_stack.resize(event_scope.max_depth + 1);
-			query_mapping.ForEachMatchedEvent(event_scope, find_stack, [&outermost_matches](EventQueryMapping::EventMatch const& match)
+			query_mapping.ForEachMatchedEvent(event_scope, find_stack, [&](EventQueryMapping::EventMatch const& match)
 			{
+				if (filter_matched_events)
+				{
+					matched_begin_indices.insert(match.event_view.index_range.Begin());
+				}
+
 				while (
 					!outermost_matches.empty()
 					&& match.event_view.index_range.IsContainsOrEqual(outermost_matches.back().index_range)
@@ -466,27 +651,33 @@ namespace UEBabyPram::InsightFilter
 					chain_text.append(events_manager.GetEventSpec(view.event_id).name_view);
 				}
 
-				// The whole subtree of the last captured event is reported under it, the depth of an event is
-				// shifted so that the child of the last captured event is the next level of the report.
 				auto const& last_captured = captured.back();
-				std::size_t last_captured_depth = captured.size();
-				std::size_t offset = last_captured.index_range.Begin() + 1;
-				while (offset < last_captured.index_range.End())
+				OutputLog<L"        Match <{}>: <{}>">(printer, group_index, std::u8string_view{ chain_text });
+				if (filter_matched_events)
 				{
-					auto descendant = event_scope.FindNextEvent({}, { offset, last_captured.index_range.End() });
-					if (!descendant)
+					print_filtered_event_tree(last_captured, matched_begin_indices);
+				}
+				else {
+					// The whole subtree of the last captured event is reported under it, the depth of an event is
+					// shifted so that the child of the last captured event is the next level of the report.
+					std::size_t last_captured_depth = captured.size();
+					std::size_t offset = last_captured.index_range.Begin() + 1;
+					while (offset < last_captured.index_range.End())
 					{
-						break;
+						auto descendant = event_scope.FindNextEvent({}, { offset, last_captured.index_range.End() });
+						if (!descendant)
+						{
+							break;
+						}
+
+						auto view = descendant;
+						view.depth = last_captured_depth + (descendant.depth - last_captured.depth);
+						reported_events.push_back(view);
+						offset = descendant.index_range.Begin() + 1;
 					}
 
-					auto view = descendant;
-					view.depth = last_captured_depth + (descendant.depth - last_captured.depth);
-					reported_events.push_back(view);
-					offset = descendant.index_range.Begin() + 1;
+					print_event_tree(reported_events);
 				}
-
-				OutputLog<L"        Match <{}>: <{}>">(printer, group_index, std::u8string_view{ chain_text });
-				print_event_tree(reported_events);
 			}
 		}
 

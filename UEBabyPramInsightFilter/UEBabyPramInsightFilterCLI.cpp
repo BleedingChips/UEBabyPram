@@ -103,7 +103,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 
   -ed, --event_detail <query>
       The matched events with their subtree, the events which only complete the P or the C
-      condition are left out (-mvc, -mnc and -md).
+      condition are left out (-mvc, -mnc, -md and -edf). With -edf only the nodes whose event id
+      is matched by the query are printed; the omitted nodes are marked with '...', and the merged
+      and non-merged elements behave the same.
 
   -ef, --event_flame_graph <query>
       The same subtrees folded into a flame graph, or into a folded stack file when -fs names one.
@@ -190,9 +192,14 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -mnc, --max_node_count <count>
                                How many nodes of one reported tree -ed prints, 0 for no limit, the
                                nodes over it and the whole subtree behind them are left out and marked
-                               with a single '...', default is 100.
+                               with a single '... (Node Count Limit)', default is 100.
   -md, --max_depth <depth>     How deep one reported tree -ed is printed, 0 for no limit, the nodes
-                               below the depth are marked with one '...' per level, default is 8.
+                               below the depth are marked with one '... (Depth Limit)' per level,
+                               default is 8.
+  -edf, --event_detail_filter  Print only the nodes whose event id is matched by the -ed query.
+                               Omitted nodes are shown with '...' between two printed nodes and at
+                               the edges of a printed subtree, marked '... (Not Matched)'. Off by
+                               default.
   -msr, --memory_sort <name|mean|max>
                                The order of the rows of -ms: name is the order of the tracker and then
                                of the tag, mean and max put the largest value first, default is name.
@@ -1114,6 +1121,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -md --max_depth, use -h for detailed help">();
 					return -1;
 				}
+			}
+			else if (argv_string == "-edf" || argv_string == "--event_detail_filter")
+			{
+				detail_config.filter_matched_events = true;
 			}
 			else if (argv_string == "-mrf" || argv_string == "--max_record_frame")
 			{

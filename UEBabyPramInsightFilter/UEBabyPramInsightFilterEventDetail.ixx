@@ -60,6 +60,9 @@ export namespace UEBabyPram::InsightFilter
 			// so the first count levels are printed, and the mark of a cut off subtree is printed once per node of the
 			// deepest printed level.
 			std::size_t max_depth = 8;
+			// Print only the nodes whose event id is matched by the query, the nodes which are not matched are
+			// represented by '...' when they are between two printed nodes or at the edge of a printed subtree.
+			bool filter_matched_events = false;
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 		};
 
@@ -138,5 +141,6 @@ export namespace UEBabyPram::InsightFilter
 		// left out are marked with '...'.
 		std::size_t max_node_count = 100;
 		std::size_t max_depth = 8;
+		bool filter_matched_events = false;
 	};
 }
