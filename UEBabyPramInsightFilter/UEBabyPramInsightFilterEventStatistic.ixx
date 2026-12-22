@@ -62,6 +62,14 @@ export namespace UEBabyPram::InsightFilter
 	// ranges and the frames of the game thread are only collected when Config::detailed is set.
 	struct EventStatisticParser : public Parser
 	{
+		enum class SortMode
+		{
+			MeanDuration,
+			MeanExcludeTime,
+			MaxDuration,
+			MaxExcludeTime,
+		};
+
 		struct Config
 		{
 			// The queries of the analysis, built from their text by ParseEventQuery, ex:
@@ -78,9 +86,11 @@ export namespace UEBabyPram::InsightFilter
 			// How many buckets the histogram of the duration of the single occurrence carries, it is only built when
 			// the count of the occurrences of an event is greater than top_count.
 			std::size_t duration_bucket_count = 5;
-			// How many events of a query the report prints, ordered by the mean duration from the largest one. 0
-			// prints every event.
+			// How many events of a query the report prints, ordered by Config::sort_mode from the largest one. 0 prints
+			// every event.
 			std::size_t max_output_count = 100000;
+			// How the events of a query are ordered in the report and the CSV file.
+			SortMode sort_mode = SortMode::MaxDuration;
 			// The path of the CSV file which the statistics are written into instead of the text report. Every
 			// statistic which carries an occurrence is one row, the content is UTF-8 and the fields follow RFC 4180.
 			std::optional<std::filesystem::path> csv_path;
@@ -101,6 +111,16 @@ export namespace UEBabyPram::InsightFilter
 			ThreadID thread_id;
 			// The entry which resolves the context switch statistic of the occurrence's range.
 			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
+		};
+
+		// One of the highest Exclude Time occurrences of an event name. It matches TopEventOccurrence but carries
+		// no context switch statistic.
+		struct TopExcludeOccurrence
+		{
+			Potato::Misc::IndexSpan<DurationSec> time_range;
+			std::size_t depth = 0;
+			DurationSec exclude_time = DurationSec::zero();
+			ThreadID thread_id;
 		};
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
@@ -129,9 +149,14 @@ export namespace UEBabyPram::InsightFilter
 				std::size_t frame_count = 0;
 				// The mean of the total time which the event took inside such a frame.
 				DurationSec mean_duration = DurationSec::zero();
+				// The mean of the total exclude time which the event took inside such a frame.
+				DurationSec mean_exclude_time = DurationSec::zero();
 				// The frame of that count in which the event took the most time, and that time.
 				Potato::Misc::IndexSpan<DurationSec> longest_frame_time_range;
 				DurationSec longest_frame_duration = DurationSec::zero();
+				// The frame of that count in which the event took the most exclude time, and that time.
+				Potato::Misc::IndexSpan<DurationSec> longest_exclude_time_frame_range;
+				DurationSec longest_frame_exclude_time = DurationSec::zero();
 			};
 
 			// The online statistics of one event inside one game frame, built while the occurrences are recorded.
@@ -139,16 +164,19 @@ export namespace UEBabyPram::InsightFilter
 			{
 				std::size_t count = 0;
 				DurationSec total_duration = DurationSec::zero();
+				DurationSec total_exclude_time = DurationSec::zero();
 				Potato::Misc::IndexSpan<DurationSec> frame_time_range;
 			};
 
 			EventStatistic(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: durations(resource), frame_accumulators(resource), frame_count_statistics(resource), duration_distribution(resource), top_occurrences(resource) {}
+				: durations(resource), exclude_times(resource), frame_accumulators(resource), frame_count_statistics(resource), duration_distribution(resource), exclude_time_distribution(resource), top_occurrences(resource), top_exclude_occurrences(resource) {}
 
 			// The count of the occurrences of the event.
 			std::size_t count = 0;
 			// One duration per occurrence, they are what the median and the standard deviation are built from.
 			std::pmr::vector<DurationSec> durations;
+			// One exclude time per occurrence, they are what the median and the standard deviation are built from.
+			std::pmr::vector<DurationSec> exclude_times;
 			// The occurrences grouped by the game frame which carries their beginning, accumulated while they are
 			// recorded so the frame ranges do not have to be kept for the whole trace.
 			std::pmr::unordered_map<std::size_t, FrameAccumulator> frame_accumulators;
@@ -158,20 +186,31 @@ export namespace UEBabyPram::InsightFilter
 			// The histogram of the duration of the single occurrence, it is built in AllAnalyzeDone() when the count of
 			// the occurrences is greater than Config::top_count.
 			std::pmr::vector<DurationDistributionBucket> duration_distribution;
+			// The histogram of the exclude time of the single occurrence.
+			std::pmr::vector<DurationDistributionBucket> exclude_time_distribution;
 			// The total duration of the occurrences.
 			DurationSec total_duration = DurationSec::zero();
 			// The total duration of the occurrences without the time spent in the child events.
 			DurationSec total_exclude_time = DurationSec::zero();
+			// The highest single duration and exclude time of the event.
+			DurationSec max_duration = DurationSec::zero();
+			DurationSec max_exclude_time = DurationSec::zero();
 			// The median of the duration of the single occurrence, which is built in AllAnalyzeDone().
 			DurationSec median_duration = DurationSec::zero();
 			// The standard deviation of the duration of the single occurrence, which is built in AllAnalyzeDone().
 			DurationSec duration_standard_deviation = DurationSec::zero();
+			// The median and the standard deviation of the exclude time of the single occurrence.
+			DurationSec median_exclude_time = DurationSec::zero();
+			DurationSec exclude_time_standard_deviation = DurationSec::zero();
 			// The top N (Config::top_count) longest occurrences. The occurrences are buffered: the buffer is only sorted
 			// when it carries more than top_count plus the slack, and it is cut to top_count in AllAnalyzeDone().
 			std::pmr::vector<TopEventOccurrence> top_occurrences;
 			// The shortest duration of the buffered occurrences, 0 while the buffer has never been sorted: an occurrence
 			// which is shorter than it can not be one of the longest ones, so it never enters the buffer.
 			DurationSec min_top_occurrence_duration = DurationSec::zero();
+			// The highest Exclude Time occurrences, buffered in the same way as the top occurrences.
+			std::pmr::vector<TopExcludeOccurrence> top_exclude_occurrences;
+			DurationSec min_top_exclude_occurrence_exclude_time = DurationSec::zero();
 		};
 
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
@@ -190,6 +229,7 @@ export namespace UEBabyPram::InsightFilter
 		{
 			DurationSec occurrence_time = DurationSec::zero();
 			DurationSec duration = DurationSec::zero();
+			DurationSec exclude_time = DurationSec::zero();
 			EventStatistic* statistic = nullptr;
 			std::size_t thread_version = 0;
 		};
@@ -347,6 +387,13 @@ export namespace UEBabyPram::InsightFilter
 		// deviation, the histogram and the statistics of the game frames. The statistics do not share anything, so
 		// they are built by several tasks when the analysis is archived (see ArchiveStatistics).
 		void BuildStatistic(EventStatistic& statistic);
+		// Whether one event statistic comes before another one in the configured sort mode.
+		bool IsEventStatisticBefore(
+			EventStatistic const& left,
+			std::u8string_view left_name,
+			EventStatistic const& right,
+			std::u8string_view right_name
+		) const;
 		// Archive every statistic with the tasks of the task context, or with this thread when it carries none, and
 		// wait for the tasks which were taken.
 		void ArchiveStatistics();
@@ -368,7 +415,11 @@ export namespace UEBabyPram::InsightFilter
 		);
 		// Update the frame statistics of one occurrence which is being recorded. When the frame is not complete
 		// yet the occurrence waits in the pending list for the frame query signal.
-		void RecordFrameOccurrenceLocked(EventStatistic& statistic, Potato::Misc::IndexSpan<DurationSec> time_range);
+		void RecordFrameOccurrenceLocked(
+			EventStatistic& statistic,
+			Potato::Misc::IndexSpan<DurationSec> time_range,
+			DurationSec exclude_time
+		);
 		// Resolve the pending frame queries against the retained frame query area.
 		void ProcessPendingFrameQueries(bool final);
 		// Build the statistics which are merged by the count of the occurrences inside one game frame, and find the
@@ -377,6 +428,9 @@ export namespace UEBabyPram::InsightFilter
 		// Build the histogram of the duration of the single occurrence when the count of the occurrences is greater
 		// than top_count.
 		void BuildDurationDistribution(EventStatistic& statistic);
+		// Build the histogram of the exclude time of the single occurrence when the count of the occurrences is
+		// greater than top_count.
+		void BuildExcludeTimeDistribution(EventStatistic& statistic);
 		// Print the timing of one event: event_name is the key of the statistic in the map of its query, and is_merged
 		// tells whether it merges every event of its element.
 		void PrintEventStatistic(Potato::Log::LogPrinter& printer, EventStatistic const& statistic, std::u8string_view event_name, bool is_merged) const;
@@ -498,6 +552,8 @@ export namespace UEBabyPram::InsightFilter
 		std::size_t duration_bucket_count = 5;
 		// How many events of a query the report prints, see Config::max_output_count.
 		std::size_t max_output_count = 100000;
+		// The order of the events of a query in the report and the CSV file, see Config::sort_mode.
+		SortMode sort_mode = SortMode::MaxDuration;
 		// Whether the detailed statistics are collected, see Config::detailed.
 		bool detailed = false;
 		// The path of the CSV file which the statistics are written into instead of the text report, it is

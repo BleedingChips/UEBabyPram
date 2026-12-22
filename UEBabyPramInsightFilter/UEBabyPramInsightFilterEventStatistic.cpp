@@ -35,6 +35,7 @@ namespace UEBabyPram::InsightFilter
 		}
 
 		using TopOccurrenceVector = std::pmr::vector<EventStatisticParser::TopEventOccurrence>;
+		using TopExcludeOccurrenceVector = std::pmr::vector<EventStatisticParser::TopExcludeOccurrence>;
 
 		// The order of the buffered top occurrences: the longest occurrence first, and the occurrences of the same
 		// duration in the order of their time range. The durations of two occurrences are often equal, so the time range
@@ -74,6 +75,45 @@ namespace UEBabyPram::InsightFilter
 			return occurrences.back().time_range.Size();
 		}
 
+		// The order of the buffered top exclude time occurrences: the highest Exclude Time first, and the occurrences
+		// with the same Exclude Time in the order of their time range.
+		bool IsHigherTopExcludeOccurrence(
+			EventStatisticParser::TopExcludeOccurrence const& left,
+			EventStatisticParser::TopExcludeOccurrence const& right
+		)
+		{
+			if (left.exclude_time != right.exclude_time)
+			{
+				return left.exclude_time > right.exclude_time;
+			}
+
+			if (left.time_range.Begin() != right.time_range.Begin())
+			{
+				return left.time_range.Begin() < right.time_range.Begin();
+			}
+
+			return left.time_range.End() < right.time_range.End();
+		}
+
+		// Sort the buffer from the highest Exclude Time to the lowest one, drop the occurrences beyond count and
+		// return the Exclude Time of the shortest kept one.
+		DurationSec TrimTopExcludeOccurrences(TopExcludeOccurrenceVector& occurrences, std::size_t count)
+		{
+			if (occurrences.empty())
+			{
+				return DurationSec::zero();
+			}
+
+			std::sort(occurrences.begin(), occurrences.end(), IsHigherTopExcludeOccurrence);
+
+			if (occurrences.size() > count)
+			{
+				occurrences.erase(occurrences.begin() + count, occurrences.end());
+			}
+
+			return occurrences.back().exclude_time;
+		}
+
 		// The printer which collects the lines of one statistic into a buffer, so the lines are formatted by the
 		// printing tasks and written by this thread in the order of the report.
 		struct StringLogPrinter : public Potato::Log::LogPrinter
@@ -108,6 +148,7 @@ namespace UEBabyPram::InsightFilter
 		, top_occurrence_buffer_limit(GetTopNBufferLimit(in_config.top_count))
 		, duration_bucket_count(in_config.duration_bucket_count)
 		, max_output_count(in_config.max_output_count)
+		, sort_mode(in_config.sort_mode)
 		, detailed(in_config.detailed)
 		, csv_path(std::move(in_config.csv_path))
 	{
@@ -580,8 +621,17 @@ namespace UEBabyPram::InsightFilter
 		target.count += source.count;
 		target.total_duration += source.total_duration;
 		target.total_exclude_time += source.total_exclude_time;
+		if (source.max_duration > target.max_duration)
+		{
+			target.max_duration = source.max_duration;
+		}
+		if (source.max_exclude_time > target.max_exclude_time)
+		{
+			target.max_exclude_time = source.max_exclude_time;
+		}
 
 		target.durations.insert(target.durations.end(), source.durations.begin(), source.durations.end());
+		target.exclude_times.insert(target.exclude_times.end(), source.exclude_times.begin(), source.exclude_times.end());
 		for (auto const& [frame_index, frame_accumulator] : source.frame_accumulators)
 		{
 			auto [found, inserted] = target.frame_accumulators.try_emplace(frame_index, frame_accumulator);
@@ -589,6 +639,7 @@ namespace UEBabyPram::InsightFilter
 			{
 				found->second.count += frame_accumulator.count;
 				found->second.total_duration += frame_accumulator.total_duration;
+				found->second.total_exclude_time += frame_accumulator.total_exclude_time;
 				found->second.frame_time_range = frame_accumulator.frame_time_range;
 			}
 		}
@@ -603,8 +654,23 @@ namespace UEBabyPram::InsightFilter
 			target.min_top_occurrence_duration = TrimTopOccurrences(target.top_occurrences, top_count);
 		}
 
+		for (auto const& occurrence : source.top_exclude_occurrences)
+		{
+			target.top_exclude_occurrences.push_back(occurrence);
+		}
+
+		if (target.top_exclude_occurrences.size() > top_occurrence_buffer_limit)
+		{
+			target.min_top_exclude_occurrence_exclude_time = TrimTopExcludeOccurrences(
+				target.top_exclude_occurrences,
+				top_count
+			);
+		}
+
 		source.top_occurrences.clear();
+		source.top_exclude_occurrences.clear();
 		source.durations.clear();
+		source.exclude_times.clear();
 		source.frame_accumulators.clear();
 	}
 
@@ -624,11 +690,20 @@ namespace UEBabyPram::InsightFilter
 		++statistic.count;
 		statistic.total_duration += duration;
 		statistic.total_exclude_time += exclude_time;
+		if (duration > statistic.max_duration)
+		{
+			statistic.max_duration = duration;
+		}
+		if (exclude_time > statistic.max_exclude_time)
+		{
+			statistic.max_exclude_time = exclude_time;
+		}
 		if (detailed)
 		{
 			// The durations and the time ranges are only collected for the detailed statistics.
 			statistic.durations.push_back(duration);
-			RecordFrameOccurrenceLocked(statistic, event_view.time_range);
+			statistic.exclude_times.push_back(exclude_time);
+			RecordFrameOccurrenceLocked(statistic, event_view.time_range, exclude_time);
 		}
 
 		if (top_count == 0)
@@ -638,36 +713,57 @@ namespace UEBabyPram::InsightFilter
 
 		// An occurrence which is shorter than the shortest buffered one can not be one of the longest occurrences, so
 		// it is dropped without creating its listener. The shortest is 0 while the buffer has never been sorted.
-		if (duration < statistic.min_top_occurrence_duration)
+		if (duration >= statistic.min_top_occurrence_duration)
 		{
-			return;
+			// Keep the buffered top N longest occurrences, the buffer is only sorted when it is over its limit.
+			auto& occurrence = statistic.top_occurrences.emplace_back();
+			occurrence.time_range = event_view.time_range;
+			occurrence.depth = event_view.depth;
+			occurrence.exclude_time = exclude_time;
+			occurrence.thread_id = thread_id;
+
+			// The context switch statistic is resolved by the pending time range list of the parser, so the
+			// occurrence does not hold the context switch blocks itself.
+			occurrence.context_switch_statis = context_switch_statis_list.Add(
+				context_switch_event_list,
+				system_thread_id,
+				event_view.time_range,
+				&shared_resource
+			);
+
+			// The sort keeps the longest top_count occurrences, and the shortest of the kept ones is what the occurrences
+			// which follow are compared with.
+			if (statistic.top_occurrences.size() > top_occurrence_buffer_limit)
+			{
+				statistic.min_top_occurrence_duration = TrimTopOccurrences(statistic.top_occurrences, top_count);
+			}
 		}
 
-		// Keep the buffered top N longest occurrences, the buffer is only sorted when it is over its limit.
-		auto& occurrence = statistic.top_occurrences.emplace_back();
-		occurrence.time_range = event_view.time_range;
-		occurrence.depth = event_view.depth;
-		occurrence.exclude_time = exclude_time;
-		occurrence.thread_id = thread_id;
-
-		// The context switch statistic is resolved by the pending time range list of the parser, so the
-		// occurrence does not hold the context switch blocks itself.
-		occurrence.context_switch_statis = context_switch_statis_list.Add(
-			context_switch_event_list,
-			system_thread_id,
-			event_view.time_range,
-			&shared_resource
-		);
-
-		// The sort keeps the longest top_count occurrences, and the shortest of the kept ones is what the occurrences
-		// which follow are compared with.
-		if (statistic.top_occurrences.size() > top_occurrence_buffer_limit)
+		if (exclude_time >= statistic.min_top_exclude_occurrence_exclude_time)
 		{
-			statistic.min_top_occurrence_duration = TrimTopOccurrences(statistic.top_occurrences, top_count);
+			// The Top Exclude Time list keeps the highest Exclude Time occurrences. It carries no context switch
+			// statistic, which is what separates it from the Top Occurrence list.
+			auto& occurrence = statistic.top_exclude_occurrences.emplace_back();
+			occurrence.time_range = event_view.time_range;
+			occurrence.depth = event_view.depth;
+			occurrence.exclude_time = exclude_time;
+			occurrence.thread_id = thread_id;
+
+			if (statistic.top_exclude_occurrences.size() > top_occurrence_buffer_limit)
+			{
+				statistic.min_top_exclude_occurrence_exclude_time = TrimTopExcludeOccurrences(
+					statistic.top_exclude_occurrences,
+					top_count
+				);
+			}
 		}
 	}
 
-	void EventStatisticParser::RecordFrameOccurrenceLocked(EventStatistic& statistic, Potato::Misc::IndexSpan<DurationSec> time_range)
+	void EventStatisticParser::RecordFrameOccurrenceLocked(
+		EventStatistic& statistic,
+		Potato::Misc::IndexSpan<DurationSec> time_range,
+		DurationSec exclude_time
+	)
 	{
 		auto result = game_frame_recoder.QueryFrame(
 			game_frame_recoder.GetGameThreadSystemID(),
@@ -683,6 +779,7 @@ namespace UEBabyPram::InsightFilter
 				auto& accumulator = found->second;
 				accumulator.count += 1;
 				accumulator.total_duration += time_range.Size();
+				accumulator.total_exclude_time += exclude_time;
 				accumulator.frame_time_range = result.frame->time_range;
 			}
 			return;
@@ -699,6 +796,7 @@ namespace UEBabyPram::InsightFilter
 			pending_frame_queries.push_back(PendingFrameQuery{
 				time_range.Begin(),
 				time_range.Size(),
+				exclude_time,
 				&statistic,
 				result.thread_version
 			});
@@ -744,6 +842,7 @@ namespace UEBabyPram::InsightFilter
 					auto& accumulator = found->second;
 					accumulator.count += 1;
 					accumulator.total_duration += query.duration;
+					accumulator.total_exclude_time += query.exclude_time;
 					accumulator.frame_time_range = result.frame->time_range;
 				}
 				continue;
@@ -809,6 +908,10 @@ namespace UEBabyPram::InsightFilter
 		{
 			TrimTopOccurrences(statistic.top_occurrences, top_count);
 		}
+		if (statistic.top_exclude_occurrences.size() > top_count)
+		{
+			TrimTopExcludeOccurrences(statistic.top_exclude_occurrences, top_count);
+		}
 
 		// The durations are sorted first, so the median is the middle one for an odd count and the mean of the two
 		// middle ones for an even count.
@@ -835,9 +938,30 @@ namespace UEBabyPram::InsightFilter
 			}
 			statistic.duration_standard_deviation = DurationSec{ std::sqrt(square_distance / static_cast<double>(statistic.count)) };
 
+			std::sort(statistic.exclude_times.begin(), statistic.exclude_times.end());
+			if ((statistic.count % 2) != 0)
+			{
+				statistic.median_exclude_time = statistic.exclude_times[middle_index];
+			}
+			else {
+				statistic.median_exclude_time = (statistic.exclude_times[middle_index - 1] + statistic.exclude_times[middle_index]) / 2.0;
+			}
+
+			DurationSec mean_exclude_time = statistic.total_exclude_time / static_cast<double>(statistic.count);
+			double exclude_square_distance = 0.0;
+			for (auto const& exclude_time : statistic.exclude_times)
+			{
+				double distance = (exclude_time - mean_exclude_time).count();
+				exclude_square_distance += distance * distance;
+			}
+			statistic.exclude_time_standard_deviation = DurationSec{
+				std::sqrt(exclude_square_distance / static_cast<double>(statistic.count))
+			};
+
 			// The frames are complete now, and the histogram is built from the sorted durations.
 			BuildFrameStatistic(statistic);
 			BuildDurationDistribution(statistic);
+			BuildExcludeTimeDistribution(statistic);
 		}
 
 		// The context switch events are complete now, so an occurrence reads the time which its thread spent out of the
@@ -857,6 +981,44 @@ namespace UEBabyPram::InsightFilter
 
 		// Report the longest occurrence first, and the occurrences of the same duration in the order of their time range.
 		std::sort(statistic.top_occurrences.begin(), statistic.top_occurrences.end(), IsLongerTopOccurrence);
+		std::sort(statistic.top_exclude_occurrences.begin(), statistic.top_exclude_occurrences.end(), IsHigherTopExcludeOccurrence);
+	}
+
+	bool EventStatisticParser::IsEventStatisticBefore(
+		EventStatistic const& left,
+		std::u8string_view left_name,
+		EventStatistic const& right,
+		std::u8string_view right_name
+	) const
+	{
+		auto sort_value = [this](EventStatistic const& statistic) -> double {
+			switch (sort_mode)
+			{
+			case SortMode::MeanDuration:
+				return statistic.count == 0
+					? 0.0
+					: statistic.total_duration.count() / static_cast<double>(statistic.count);
+			case SortMode::MeanExcludeTime:
+				return statistic.count == 0
+					? 0.0
+					: statistic.total_exclude_time.count() / static_cast<double>(statistic.count);
+			case SortMode::MaxDuration:
+				return statistic.max_duration.count();
+			case SortMode::MaxExcludeTime:
+				return statistic.max_exclude_time.count();
+			}
+
+			return 0.0;
+		};
+
+		double const left_value = sort_value(left);
+		double const right_value = sort_value(right);
+		if (left_value != right_value)
+		{
+			return left_value > right_value;
+		}
+
+		return left_name < right_name;
 	}
 
 	void EventStatisticParser::ArchiveStatistics()
@@ -961,7 +1123,7 @@ namespace UEBabyPram::InsightFilter
 		// when it found nothing, so it does not spin.
 		//
 		// The tasks run on the threads of the context: the parser creates the threads here. The thread count is
-		// (GetSuggestThreadCount() - 2) clamped to [2, 8), and every stage runs one primary task and (thread count - 2)
+		// (GetSuggestThreadCount() - 2) clamped to [2, 10], and every stage runs one primary task and (thread count - 2)
 		// secondary tasks with the secondary count capped at max_secondary_task_count. When the thread count is below
 		// 2 no secondary task is added. The parser keeps the nodes, because the task context only queues them, so a node
 		// which commits itself has to outlive the call which created it.
@@ -969,11 +1131,11 @@ namespace UEBabyPram::InsightFilter
 
 		std::size_t const suggest_thread_count = Potato::Task::Context::GetSuggestThreadCount();
 		// The parse thread and the trace reader keep two cores, and the tasks share the rest of the machine. The
-		// minimum thread count is 2 and the maximum is strictly below 8.
+		// minimum thread count is 2 and the maximum is 10.
 		std::size_t const thread_count = std::clamp<std::size_t>(
 			suggest_thread_count > 2 ? suggest_thread_count - 2 : 0,
 			2,
-			7
+			10
 		);
 		// Every stage runs one primary task and (threads - 2) secondary tasks, and the secondary tasks are capped at
 		// max_secondary_task_count. A thread count which is below 2 adds no secondary task.
@@ -1369,18 +1531,27 @@ namespace UEBabyPram::InsightFilter
 				frame_count_statistic.count = frame_record->count;
 				frame_count_statistic.frame_count = 1;
 				frame_count_statistic.mean_duration = frame_record->total_duration;
+				frame_count_statistic.mean_exclude_time = frame_record->total_exclude_time;
 				frame_count_statistic.longest_frame_time_range = frame_record->frame_time_range;
 				frame_count_statistic.longest_frame_duration = frame_record->total_duration;
+				frame_count_statistic.longest_exclude_time_frame_range = frame_record->frame_time_range;
+				frame_count_statistic.longest_frame_exclude_time = frame_record->total_exclude_time;
 			}
 			else {
 				find->frame_count += 1;
 				find->mean_duration += frame_record->total_duration;
+				find->mean_exclude_time += frame_record->total_exclude_time;
 
 				// Every count keeps the frame of that count in which the event took the most time.
 				if (frame_record->total_duration > find->longest_frame_duration)
 				{
 					find->longest_frame_duration = frame_record->total_duration;
 					find->longest_frame_time_range = frame_record->frame_time_range;
+				}
+				if (frame_record->total_exclude_time > find->longest_frame_exclude_time)
+				{
+					find->longest_frame_exclude_time = frame_record->total_exclude_time;
+					find->longest_exclude_time_frame_range = frame_record->frame_time_range;
 				}
 			}
 		}
@@ -1391,6 +1562,8 @@ namespace UEBabyPram::InsightFilter
 			if (frame_count_statistic.frame_count > 0)
 			{
 				frame_count_statistic.mean_duration = frame_count_statistic.mean_duration / static_cast<double>(frame_count_statistic.frame_count);
+				frame_count_statistic.mean_exclude_time = frame_count_statistic.mean_exclude_time
+					/ static_cast<double>(frame_count_statistic.frame_count);
 			}
 		}
 
@@ -1449,6 +1622,51 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
+	void EventStatisticParser::BuildExcludeTimeDistribution(EventStatistic& statistic)
+	{
+		// The histogram is only built for the events which occur more than top_count times.
+		if (duration_bucket_count == 0 || statistic.count <= top_count || statistic.exclude_times.empty())
+		{
+			return;
+		}
+
+		// The exclude times are sorted, so the range between the shortest and the longest one is split into buckets
+		// of the same width.
+		double min_exclude_time = statistic.exclude_times.front().count();
+		double max_exclude_time = statistic.exclude_times.back().count();
+		double bucket_width = (max_exclude_time - min_exclude_time) / static_cast<double>(duration_bucket_count);
+
+		statistic.exclude_time_distribution.resize(duration_bucket_count);
+		for (std::size_t bucket_index = 0; bucket_index < duration_bucket_count; ++bucket_index)
+		{
+			auto& bucket = statistic.exclude_time_distribution[bucket_index];
+			bucket.duration_range = Potato::Misc::IndexSpan<DurationSec>{
+				DurationSec{ min_exclude_time + bucket_width * static_cast<double>(bucket_index) },
+				DurationSec{ min_exclude_time + bucket_width * static_cast<double>(bucket_index + 1) }
+			};
+			bucket.count = 0;
+			bucket.percent = 0.0;
+		}
+
+		for (auto const& exclude_time : statistic.exclude_times)
+		{
+			// The longest exclude time is on the end of the last bucket, so it is counted by the last bucket.
+			std::size_t bucket_index = duration_bucket_count - 1;
+			if (bucket_width > 0.0)
+			{
+				std::size_t index = static_cast<std::size_t>((exclude_time.count() - min_exclude_time) / bucket_width);
+				if (index < duration_bucket_count)
+				{
+					bucket_index = index;
+				}
+			}
+
+			auto& bucket = statistic.exclude_time_distribution[bucket_index];
+			bucket.count += 1;
+			bucket.percent = static_cast<double>(bucket.count) / static_cast<double>(statistic.count) * 100.0;
+		}
+	}
+
 
 	void EventStatisticParser::PrintEventStatistic(Potato::Log::LogPrinter& printer, EventStatistic const& statistic, std::u8string_view event_name, bool is_merged) const
 	{
@@ -1473,7 +1691,7 @@ namespace UEBabyPram::InsightFilter
 		{
 			if (detailed)
 			{
-				OutputLog<L"            Regex:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+				OutputLog<L"            Regex:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>, Median E:<{:.3f}ms>, Std E:<{:.3f}ms>">(
 					printer,
 					event_name,
 					statistic.count,
@@ -1482,7 +1700,9 @@ namespace UEBabyPram::InsightFilter
 					statistic.median_duration.count() * 1000.0,
 					statistic.duration_standard_deviation.count() * 1000.0,
 					statistic.total_exclude_time.count() * 1000.0,
-					mean_exclude_time
+					mean_exclude_time,
+					statistic.median_exclude_time.count() * 1000.0,
+					statistic.exclude_time_standard_deviation.count() * 1000.0
 				);
 			}
 			else {
@@ -1500,7 +1720,7 @@ namespace UEBabyPram::InsightFilter
 		else {
 			if (detailed)
 			{
-				OutputLog<L"            Name:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>">(
+				OutputLog<L"            Name:<{:}>, Count:<{}>, Total D:<{:.3f}ms>, Mean D:<{:.3f}ms>, Median D:<{:.3f}ms>, Std D:<{:.3f}ms>, Total E:<{:.3f}ms>, Mean E:<{:.3f}ms>, Median E:<{:.3f}ms>, Std E:<{:.3f}ms>">(
 					printer,
 					event_name,
 					statistic.count,
@@ -1509,7 +1729,9 @@ namespace UEBabyPram::InsightFilter
 					statistic.median_duration.count() * 1000.0,
 					statistic.duration_standard_deviation.count() * 1000.0,
 					statistic.total_exclude_time.count() * 1000.0,
-					mean_exclude_time
+					mean_exclude_time,
+					statistic.median_exclude_time.count() * 1000.0,
+					statistic.exclude_time_standard_deviation.count() * 1000.0
 				);
 			}
 			else {
@@ -1524,38 +1746,66 @@ namespace UEBabyPram::InsightFilter
 				);
 			}
 		}
-		if (statistic.top_occurrences.empty())
+		if (!statistic.top_occurrences.empty())
 		{
-			return;
+			OutputLog<L"                Top <{}> Longest Occurrence:">(printer, statistic.top_occurrences.size());
+
+			std::size_t index = 0;
+			for (auto const& occurrence : statistic.top_occurrences)
+			{
+				DisplayTimePoint begin_time{ occurrence.time_range.Begin() };
+				DisplayTimePoint end_time{ occurrence.time_range.End() };
+
+				// The thread name is resolved from the id, it may be missing when the thread was never discovered.
+				std::string_view thread_name{ "<Unknow>" };
+				if (auto thread_info = GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
+				{
+					thread_name = thread_info->thread_name;
+				}
+
+				OutputLog<L"                    <{:<4}> TName:<{:}>, D:<{:.3f}ms>, E:<{:.3f}ms>, CS:<{:.3f}ms>, TR: [{}, {}]">(
+					printer,
+					index,
+					thread_name,
+					occurrence.time_range.Size().count() * 1000.0,
+					occurrence.exclude_time.count() * 1000.0,
+					occurrence.context_switch_time.count() * 1000.0,
+					begin_time,
+					end_time
+				);
+
+				++index;
+			}
 		}
 
-		OutputLog<L"                Top <{}> Longest Occurrence:">(printer, statistic.top_occurrences.size());
-
-		std::size_t index = 0;
-		for (auto const& occurrence : statistic.top_occurrences)
+		if (!statistic.top_exclude_occurrences.empty())
 		{
-			DisplayTimePoint begin_time{ occurrence.time_range.Begin() };
-			DisplayTimePoint end_time{ occurrence.time_range.End() };
+			OutputLog<L"                Top <{}> Highest Exclude Time:">(printer, statistic.top_exclude_occurrences.size());
 
-			// The thread name is resolved from the id, it may be missing when the thread was never discovered.
-			std::string_view thread_name{ "<Unknow>" };
-			if (auto thread_info = GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
+			std::size_t index = 0;
+			for (auto const& occurrence : statistic.top_exclude_occurrences)
 			{
-				thread_name = thread_info->thread_name;
+				DisplayTimePoint begin_time{ occurrence.time_range.Begin() };
+				DisplayTimePoint end_time{ occurrence.time_range.End() };
+
+				std::string_view thread_name{ "<Unknow>" };
+				if (auto thread_info = GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
+				{
+					thread_name = thread_info->thread_name;
+				}
+
+				OutputLog<L"                    <{:<4}> TName:<{:}>, D:<{:.3f}ms>, E:<{:.3f}ms>, TR: [{}, {}]">(
+					printer,
+					index,
+					thread_name,
+					occurrence.time_range.Size().count() * 1000.0,
+					occurrence.exclude_time.count() * 1000.0,
+					begin_time,
+					end_time
+				);
+
+				++index;
 			}
-
-			OutputLog<L"                    <{:<4}> TName:<{:}>, D:<{:.3f}ms>, E:<{:.3f}ms>, CS:<{:.3f}ms>, TR: [{}, {}]">(
-				printer,
-				index,
-				thread_name,
-				occurrence.time_range.Size().count() * 1000.0,
-				occurrence.exclude_time.count() * 1000.0,
-				occurrence.context_switch_time.count() * 1000.0,
-				begin_time,
-				end_time
-			);
-
-			++index;
 		}
 
 		// The statistics which are merged by the count of the occurrences inside one game frame.
@@ -1565,14 +1815,18 @@ namespace UEBabyPram::InsightFilter
 
 			for (auto const& frame_count_statistic : statistic.frame_count_statistics)
 			{
-				OutputLog<L"                    <{} Time(s) In One Frame>: Frames <{}>, Mean Total D:<{:.3f}ms>, Longest TR:<[{}, {}]>, Longest D:<{:.3f}ms>">(
+				OutputLog<L"                    <{} Time(s) In One Frame>: Frames <{}>, Mean Total D:<{:.3f}ms>, Longest TR:<[{}, {}]>, Longest D:<{:.3f}ms>, Mean Total E:<{:.3f}ms>, Longest ETR:<[{}, {}]>, Longest E:<{:.3f}ms>">(
 					printer,
 					frame_count_statistic.count,
 					frame_count_statistic.frame_count,
 					frame_count_statistic.mean_duration.count() * 1000.0,
 					DisplayTimePoint{ frame_count_statistic.longest_frame_time_range.Begin() },
 					DisplayTimePoint{ frame_count_statistic.longest_frame_time_range.End() },
-					frame_count_statistic.longest_frame_duration.count() * 1000.0
+					frame_count_statistic.longest_frame_duration.count() * 1000.0,
+					frame_count_statistic.mean_exclude_time.count() * 1000.0,
+					DisplayTimePoint{ frame_count_statistic.longest_exclude_time_frame_range.Begin() },
+					DisplayTimePoint{ frame_count_statistic.longest_exclude_time_frame_range.End() },
+					frame_count_statistic.longest_frame_exclude_time.count() * 1000.0
 				);
 			}
 		}
@@ -1583,6 +1837,23 @@ namespace UEBabyPram::InsightFilter
 			OutputLog<L"                Duration Distribution <{}> Bucket(s):">(printer, statistic.duration_distribution.size());
 
 			for (auto const& bucket : statistic.duration_distribution)
+			{
+				OutputLog<L"                    <[{:.3f}ms, {:.3f}ms]>, Count:<{}>, Percent:<{:.2f}%>">(
+					printer,
+					bucket.duration_range.Begin().count() * 1000.0,
+					bucket.duration_range.End().count() * 1000.0,
+					bucket.count,
+					bucket.percent
+				);
+			}
+		}
+
+		// The histogram of the exclude time of the single occurrence.
+		if (detailed && !statistic.exclude_time_distribution.empty())
+		{
+			OutputLog<L"                ExcludeTime Distribution <{}> Bucket(s):">(printer, statistic.exclude_time_distribution.size());
+
+			for (auto const& bucket : statistic.exclude_time_distribution)
 			{
 				OutputLog<L"                    <[{:.3f}ms, {:.3f}ms]>, Count:<{}>, Percent:<{:.2f}%>">(
 					printer,
@@ -1724,6 +1995,11 @@ namespace UEBabyPram::InsightFilter
 		}
 		row.Text(u8"TotalE_ms");
 		row.Text(u8"MeanE_ms");
+		if (detailed)
+		{
+			row.Text(u8"MedianE_ms");
+			row.Text(u8"StdE_ms");
+		}
 		row.Text(u8"Query");
 		row.EndLine();
 
@@ -1745,16 +2021,10 @@ namespace UEBabyPram::InsightFilter
 				}
 			}
 
-			// The rows are ordered by the mean duration of the event, the largest one first, and the count of the
-			// reported events is limited by max_output_count.
-			std::sort(statistics.begin(), statistics.end(), [](auto const& left, auto const& right) {
-				double left_mean = left.second->total_duration.count() / static_cast<double>(left.second->count);
-				double right_mean = right.second->total_duration.count() / static_cast<double>(right.second->count);
-				if (left_mean != right_mean)
-				{
-					return left_mean > right_mean;
-				}
-				return left.first < right.first;
+			// The rows are ordered by the configured sort mode, and the count of the reported events is limited by
+			// max_output_count.
+			std::sort(statistics.begin(), statistics.end(), [this](auto const& left, auto const& right) {
+				return IsEventStatisticBefore(*left.second, left.first, *right.second, right.first);
 			});
 
 			if (max_output_count != 0 && statistics.size() > max_output_count)
@@ -1783,6 +2053,11 @@ namespace UEBabyPram::InsightFilter
 				}
 				row.Milliseconds(statistic->total_exclude_time);
 				row.Milliseconds(statistic->total_exclude_time / static_cast<double>(statistic->count));
+				if (detailed)
+				{
+					row.Milliseconds(statistic->median_exclude_time);
+					row.Milliseconds(statistic->exclude_time_standard_deviation);
+				}
 				row.Text(encoded_query_text);
 				row.EndLine();
 			}
@@ -1849,16 +2124,10 @@ namespace UEBabyPram::InsightFilter
 
 			std::size_t const counted_event_count = entries.size();
 
-			// The events are printed from the largest mean duration to the smallest one, and the count of the
-			// reported events is limited by max_output_count.
-			std::sort(entries.begin(), entries.end(), [](auto const& left, auto const& right) {
-				double left_mean = left.second->total_duration.count() / static_cast<double>(left.second->count);
-				double right_mean = right.second->total_duration.count() / static_cast<double>(right.second->count);
-				if (left_mean != right_mean)
-				{
-					return left_mean > right_mean;
-				}
-				return left.first < right.first;
+			// The events are printed in the configured sort mode, and the count of the reported events is limited by
+			// max_output_count.
+			std::sort(entries.begin(), entries.end(), [this](auto const& left, auto const& right) {
+				return IsEventStatisticBefore(*left.second, left.first, *right.second, right.first);
 			});
 
 			if (max_output_count != 0 && entries.size() > max_output_count)

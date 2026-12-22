@@ -32,9 +32,11 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The version of the tool, which -v --version reports. It is kept in the command line of this tool only, so the
 		// log filter carries its own version and a new version of one tool never rebuilds the other one.
-		constexpr std::string_view version = "1.5";
+		constexpr std::string_view version = "1.6";
 		// The asset loading parser is temporarily not reachable from the command line.
 		constexpr bool enable_asset_loading = false;
+		// The exclude statistic parser is temporarily not reachable from the command line.
+		constexpr bool enable_exclude_statistic = false;
 
 		void PrintGeneralHelp()
 		{
@@ -88,18 +90,15 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 
   -es, --event_stat <query>
       The statistics of the chain element: the count, the total, the mean and the top occurrences
-      (-tx). The events are ordered by the mean duration, the largest one first, and -meoc limits
-      how many of them are printed per query. The detailed fields (the median and the standard
-      deviation of the duration, the duration histogram and the counts of the occurrences inside
-      one game frame) are only collected with -esd, and -dbc sets the bucket count of the
-      histogram. The query may be given more than once, and every query keeps its own statistics.
+      (-tx). The events are ordered by -esr, which defaults to max_duration, and -meoc limits how
+      many of them are printed per query. The detailed fields (the median and the standard
+      deviation of the duration and the exclude time, both histograms and the counts of the
+      occurrences inside one game frame) are only collected with -esd, and -dbc sets the bucket
+      count of the histograms. The query may be given more than once, and every query keeps its
+      own statistics.
 
   -ex, --exclude_stat <query>
-      The event names whose highest Exclude Time is the largest, -xt limits how many names are
-      printed. The Exclude Time of an occurrence is its duration without the time of its children.
-      Every occurrence of a name is counted, and the row reports the highest Exclude Time with the
-      time range and the duration of that occurrence, and the count, the mean and the standard
-      deviation of the Exclude Time of every occurrence of the name.
+      Temporarily disabled.
 
   -ed, --event_detail <query>
       The matched events with their subtree, the events which only complete the P or the C
@@ -178,6 +177,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -mlc, --max_location_count <count>
                                How many event locations -r reports, 0 for no limit, default is 256.
   -tx, --top_count <count>     How many occurrences -es reports in its top list, default is 5.
+  -esr, --event_stat_sort <mode>
+                               The order of the -es events: mean_duration, mean_exclude_time,
+                               max_duration or max_exclude_time, default is max_duration.
   -meoc, --max_event_output_count <count>
                                How many events -es reports per query, ordered by the mean duration from the
                                largest one, 0 for no limit, default is 100000.
@@ -460,8 +462,15 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					return -1;
 				}
 			}
+			/*
 			else if (argv_string == "-ex" || argv_string == "--exclude_stat")
 			{
+				if constexpr (!enable_exclude_statistic)
+				{
+					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-ex --exclude_stat is temporarily disabled, use -h for detailed help">();
+					return -1;
+				}
+
 				if (i + 1 < argc)
 				{
 					if (statistic_exclude)
@@ -498,6 +507,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					return -1;
 				}
 			}
+			*/
 			else if (argv_string == "-ed" || argv_string == "--event_detail")
 			{
 				if (i + 1 < argc)
@@ -920,6 +930,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					return -1;
 				}
 			}
+			/*
 			else if (argv_string == "-al" || argv_string == "--asset_loading")
 			{
 				if constexpr (!enable_asset_loading)
@@ -929,6 +940,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 				}
 				asset_loading = true;
 			}
+			*/
 			else if (argv_string == "-xt" || argv_string == "--exclude_top_count")
 			{
 				if (i + 1 < argc)
@@ -1021,6 +1033,38 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			{
 				// The detailed statistics are off by default, the flag only turns them on.
 				statistic_config.detailed = true;
+			}
+			else if (argv_string == "-esr" || argv_string == "--event_stat_sort")
+			{
+				if (i + 1 < argc)
+				{
+					std::string_view mode = argv[i + 1];
+					if (mode == "mean_duration" || mode == "mean-duration")
+					{
+						statistic_config.sort_mode = EventStatisticParser::SortMode::MeanDuration;
+					}
+					else if (mode == "mean_exclude_time" || mode == "mean-exclude-time")
+					{
+						statistic_config.sort_mode = EventStatisticParser::SortMode::MeanExcludeTime;
+					}
+					else if (mode == "max_duration" || mode == "max-duration")
+					{
+						statistic_config.sort_mode = EventStatisticParser::SortMode::MaxDuration;
+					}
+					else if (mode == "max_exclude_time" || mode == "max-exclude-time")
+					{
+						statistic_config.sort_mode = EventStatisticParser::SortMode::MaxExcludeTime;
+					}
+					else {
+						Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-esr --event_stat_sort <mode> : <{}> is not a valid mode, use mean_duration, mean_exclude_time, max_duration or max_exclude_time, use -h for detailed help">(mode);
+						return -1;
+					}
+					++i;
+				}
+				else {
+					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -esr --event_stat_sort, use -h for detailed help">();
+					return -1;
+				}
 			}
 			else if (argv_string == "-csv" || argv_string == "--csv")
 			{
