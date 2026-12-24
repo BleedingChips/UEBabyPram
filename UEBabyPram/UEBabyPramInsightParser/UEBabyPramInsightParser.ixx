@@ -62,6 +62,25 @@ export namespace UEBabyPram::InsightParser
 		friend void ExecuteParser(DcomentWrapper& Resource, ParserInterface& Parser, ContextWrapperInterface& Wrapper);
 	};
 
+	struct MetaDataLayoutWrapper {
+		using MetaDataSpaceType = BaseParser::MetaDataSpaceType;
+		
+		using EnumFunction = Potato::TMP::FunctionRef<void(std::wstring_view, MetaDataSpaceType)>;
+
+		bool Enum(EnumFunction func) const;
+		
+		operator bool() const { return data != nullptr; }
+		MetaDataLayoutWrapper() = default;
+		MetaDataLayoutWrapper(MetaDataLayoutWrapper const&) = default;
+		MetaDataLayoutWrapper& operator=(MetaDataLayoutWrapper const&) = default;
+
+	private:
+		MetaDataLayoutWrapper(void const* data) : data(data) {}
+		void const* data;
+
+		friend struct ParserInterface;
+	};
+
 	struct ParserInterface : private BaseParser
 	{
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override { return false; }
@@ -123,6 +142,8 @@ export namespace UEBabyPram::InsightParser
 			ThreadSystemID thread_system_id;
 			std::string_view thread_name;
 		};
+
+		virtual void OnMetaDataSpaceDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)  {}
 
 		std::optional<CPUEventInfo> GetCPUEventInfo(EventID event_id) const;
 		std::optional<ThreadInfo> GetThreadInfo(ThreadID thread_id) const;
@@ -231,7 +252,9 @@ export namespace UEBabyPram::InsightParser
 
 		virtual ParserThreadTimeLine* GetThreadTimeLine(uint32 thread_id) override;
 
-		virtual uint32 AddMetaDataLayout(wchar_t const* format, wchar_t const* const* field_names, std::size_t field_names_len) override { return 0; }
+		virtual void AddMetaDataLayout(uint32 event_id, uint8 const* data) override { 
+			OnMetaDataSpaceDiscoved(EventID{ event_id }, MetaDataLayoutWrapper{ static_cast<void const*>(data) });
+		}
 
 		//virtual void SetMetadataSpec(uint32 event_id, uint32 metadata_space_id) override {}
 		virtual bool IsThreadRequired(uint32 thread_id) const override { return IsThreadRequired(ThreadID(thread_id)); }

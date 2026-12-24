@@ -822,6 +822,9 @@ namespace UEBabyPram::InsightParser
 
 	void CPUScopeAnalyzer::OnMetadataSpec(const FOnEventContext& Context)
 	{
+		const auto& EventData = Context.EventData;
+		uint32 SpecId = EventData.GetValue<uint32>("Id");
+		Parser.AddMetaDataLayout(SpecId, reinterpret_cast<uint8 const*>(&EventData));
 		/*
 		const auto& EventData = Context.EventData;
 

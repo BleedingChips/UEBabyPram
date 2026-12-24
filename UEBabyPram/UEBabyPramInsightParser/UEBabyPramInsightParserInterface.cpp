@@ -7,6 +7,8 @@
 #include "Trace\DataStream.h"
 #include "TraceServices/Model/Threads.h"
 #include "TraceServices/Model/TimingProfiler.h"
+#include "Serialization/MemoryReader.h"
+#include "CborReader.h"
 
 #include "UEBabyPramInsightParserAnalysisInterface.h"
 #include "UEBabyPramInsightParserCPUAnalysis.h"
@@ -113,6 +115,107 @@ namespace UEBabyPram::InsightParser
 			break;
 		}
 		return false;
+	}
+
+
+	bool BaseParser::EnumMetaDataSpace(uint8 const* Data, void (*Function)(void*, wchar_t const*, uint32, MetaDataSpaceType), void* Object)
+	{
+		if (Data == nullptr || Function == nullptr)
+		{
+			return false;
+		}
+
+		auto& EventData = *reinterpret_cast<UE::Trace::IAnalyzer::FEventData const*>(Data);
+
+		FString Name;
+		FString NameFormat;
+		EventData.GetString("Name", Name);
+		EventData.GetString("NameFormat", NameFormat);
+		TArrayView<const uint8> FieldNames = EventData.GetArrayView<uint8>("FieldNames");
+
+		FStringView NameView = Name;
+		FStringView NameFormatView = NameFormat;
+
+		(*Function)(Object, NameView.GetData(), NameView.Len(), MetaDataSpaceType::Name);
+		(*Function)(Object, NameFormatView.GetData(), NameFormatView.Len(), MetaDataSpaceType::NameFormat);
+
+		if (Name.Compare(NameFormat) == 0)
+		{
+			Name.Empty();
+		}
+
+		int Index = 0;
+		while (Index < NameFormat.Len() && Index < Name.Len())
+		{
+			if (Name[Index] != NameFormat[Index])
+			{
+				break;
+			}
+
+			++Index;
+		}
+
+		if (Index > 1)
+		{
+			NameFormat.MidInline(Index);
+		}
+
+		if (Name.IsEmpty())
+		{
+			const FString Separators = TEXT("% (=");
+			Index = 0;
+			bool bIsInFormatSpecifier = false;
+			while (Index < NameFormat.Len())
+			{
+				int32 SpecIndex = -1;
+				if (Separators.FindChar(NameFormat[Index], SpecIndex))
+				{
+					Name = NameFormat.Left(Index);
+					NameFormat.MidInline(Index);
+					break;
+				}
+
+				++Index;
+			}
+
+			if (Name.IsEmpty())
+			{
+				if (!NameFormat.IsEmpty())
+				{
+					Name = NameFormat;
+					NameFormat.Empty();
+				}
+			}
+		}
+
+		NameFormatView = NameFormat;
+
+		(*Function)(Object, NameFormatView.GetData(), NameFormatView.Len(), MetaDataSpaceType::Format);
+
+
+		if (FieldNames.Num() > 0)
+		{
+			FMemoryReaderView MemoryReader(FieldNames);
+			FCborReader CborReader(&MemoryReader, ECborEndianness::StandardCompliant);
+			FCborContext CborContext;
+
+			FString Field;
+			while (CborReader.ReadNext(CborContext))
+			{
+				if (CborContext.MajorType() == ECborCode::TextString)
+				{
+					Field.Empty();
+					Field = CborContext.AsString();
+					FStringView FieldView = Field;
+					(*Function)(Object, FieldView.GetData(), FieldView.Len(), MetaDataSpaceType::Field);
+				}
+			}
+		}
+		else {
+			(*Function)(Object, nullptr, 0, MetaDataSpaceType::Field);
+		}
+
+		return true;
 	}
 }
 

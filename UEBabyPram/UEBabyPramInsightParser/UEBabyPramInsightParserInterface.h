@@ -47,7 +47,7 @@ namespace UEBabyPram::InsightParser
 	struct BaseParser
 	{
 		static uint32 GetInvalidMetadataSpecId() { return (uint32)-1; }
-		virtual uint32 AddMetaDataLayout(wchar_t const* format, wchar_t const* const* field_names, std::size_t field_names_len) { return 0; }
+		virtual void AddMetaDataLayout(uint32 space_id, uint8 const* data_context) {  }
 		virtual bool IsThreadResuiredSystemId(uint32 thread_system_id) const { return true; }
 		virtual bool IsThreadRequired(uint32 thread_id) const { return true; }
 		virtual bool IsParserRequired(ParserRequireFlag mask) const { return true; }
@@ -79,6 +79,16 @@ namespace UEBabyPram::InsightParser
 		virtual void OnClassInfo(uint64 class_info, char const* class_name, uint32 class_name_len, wchar_t const* class_name32, uint32 class_name32_len) {}
 		virtual void OnBatchIssued(uint64 batch_id, double time) {}
 		virtual void OnBatchResolved(uint64 batch_id, double time, uint64 total_size) {}
+		
+		enum class MetaDataSpaceType : uint32
+		{
+			Name,
+			NameFormat,
+			Format,
+			Field,
+		};
+		
+		static bool EnumMetaDataSpace(uint8 const* Data, void (*Function)(void*, wchar_t const*, uint32, MetaDataSpaceType), void *Object);
 	};
 
 	using AsyncFunctionT = bool(*)(void*);

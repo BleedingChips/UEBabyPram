@@ -257,7 +257,6 @@ namespace UEBabyPram::InsightFilter
 		// The names of the events come from the specs and from the metadata, the stack trees carry the timing, and the
 		// context switch events carry the time which the thread spent out of the CPU.
 		return flag == ParserRequireFlag::EVENT_SPEC
-			|| flag == ParserRequireFlag::META_DATA
 			|| flag == ParserRequireFlag::CPU_EVENT
 			|| flag == ParserRequireFlag::CONTEXT_SWITCH;
 	}

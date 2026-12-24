@@ -173,6 +173,14 @@ namespace UEBabyPram::InsightParser
 		return std::nullopt;
 	}
 
+	bool MetaDataLayoutWrapper::Enum(EnumFunction info_func) const
+	{
+		return BaseParser::EnumMetaDataSpace(reinterpret_cast<uint8 const*>(data), [](void* Object, wchar_t const* String, uint32 Len, MetaDataSpaceType Type) {
+			(*static_cast<Potato::TMP::FunctionRef<void(std::wstring_view, MetaDataSpaceType)>*>(Object))(std::wstring_view{ String, Len }, Type);
+			}, &info_func
+		);
+	}
+
 	/*
 	void ParserInterface::SetMetadata(uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 TimerId, uint32 ThreadId)
 	{

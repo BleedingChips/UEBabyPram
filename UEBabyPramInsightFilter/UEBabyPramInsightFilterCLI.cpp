@@ -7,6 +7,7 @@ module UEBabyPramInsightFilterCLI;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightFilterAssetLoading;
+import UEBabyPramInsightFilterMetaDataTest;
 import UEBabyPramInsightFilterGameThread;
 import UEBabyPramInsightFilterEventFilter;
 import UEBabyPramInsightFilterEventSearch;
@@ -160,6 +161,11 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       reported with their typed id values and the names with their UTF-8/wide string views. The
       statistics and the dependency graph are not built yet.
 
+  -mdt, --metadata_test
+      Test parser which only requests ParserRequireFlag::META_DATA. It prints every metadata space
+      description with its EventID and all entries of the layout: Name, NameFormat, Format and the
+      Field names.
+
   --all_samples
       Split the time range which -mv selects into -mvp equal segments and report the four points
       and the statistics of every segment.
@@ -234,7 +240,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
     with -o or -a either.
     -mt and -mtt can not be used at the same time.
     The modes are exclusive as well: only one of -r, -es, -ex, -ed, -ef, -ts, -cs, -ms, -mv, -mt,
-    -mtt, -bm and -al may be given.
+    -mtt, -bm, -al and -mdt may be given.
 )HELP">(*Log::GetSTDOutPrinter());
 		}
 	}
@@ -298,6 +304,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		bool statistic_context_switch = false;
 		bool search_book_marks = false;
 		bool asset_loading = false;
+		bool test_metadata = false;
 		bool memory_value_all_samples = false;
 		// Whether the report file is named by -o or by -a, the two can not be given at the same time.
 		bool output_given = false;
@@ -941,6 +948,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 				asset_loading = true;
 			}
 			*/
+			else if (argv_string == "-mdt" || argv_string == "--metadata_test")
+			{
+				test_metadata = true;
+			}
 			else if (argv_string == "-xt" || argv_string == "--exclude_top_count")
 			{
 				if (i + 1 < argc)
@@ -1352,6 +1363,12 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			return -1;
 		}
 
+		if (test_metadata && (search_event || statistic_event || detail_event || flame_event || search_thread || statistic_memory || statistic_memory_value || search_memory_tag || statistic_context_switch || search_book_marks || statistic_exclude || asset_loading))
+		{
+			Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-mdt --metadata_test can not be used with another report mode, use -h for detailed help">();
+			return -1;
+		}
+
 		if (search_thread)
 		{
 			setting.parser = std::make_unique<ThreadSearchParser>(std::move(thread_config));
@@ -1395,6 +1412,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		else if (search_event)
 		{
 			setting.parser = std::make_unique<EventSearchParser>(std::move(search_config));
+		}
+		else if (test_metadata)
+		{
+			setting.parser = std::make_unique<MetaDataTestParser>();
 		}
 		else if (asset_loading)
 		{

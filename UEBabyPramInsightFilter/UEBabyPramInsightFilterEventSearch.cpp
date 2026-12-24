@@ -81,8 +81,7 @@ namespace UEBabyPram::InsightFilter
 		// The event spec carries the name and the definition location of every event, and the
 		// metadata carries the name of the event of the CPU scope logger, which carries no location.
 		// The event batch, which carries the timing data, does not have to be parsed.
-		return flag == ParserRequireFlag::EVENT_SPEC
-			|| flag == ParserRequireFlag::META_DATA;
+		return flag == ParserRequireFlag::EVENT_SPEC;
 	}
 
 	void EventSearchParser::AllAnalyzeDone()

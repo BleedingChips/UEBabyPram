@@ -504,7 +504,6 @@ namespace UEBabyPram::InsightFilter
 		// The event spec carries the names, the metadata carries the spec of the CPU scope logger, and the CPU event
 		// carries the stack tree which carries the timing of every occurrence.
 		return flag == ParserRequireFlag::EVENT_SPEC
-			|| flag == ParserRequireFlag::META_DATA
 			|| flag == ParserRequireFlag::CPU_EVENT;
 	}
 
