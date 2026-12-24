@@ -3,6 +3,7 @@ module;
 export module UEBabyPramInsightParserMemoryTagsManager;
 
 import UEBabyPramInsightParser;
+import Potato;
 import std;
 
 export namespace UEBabyPram::InsightParser
@@ -87,13 +88,13 @@ export namespace UEBabyPram::InsightParser
 		// blocks of the specs with the views of its names. The name of the tag is the last segment of the
 		// full name when the tag has a parent, and it is the full name itself otherwise. True is returned
 		// when the spec is stored for the first time, and false when the id is invalid or already stored.
-		bool AddTag(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name);
+		bool AddTag(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name);
 		// Store the name of a tracker and append its spec, the return value is the same as the one of
 		// AddTag.
-		bool AddTracker(MemoryTrackerId tracker_id, std::u8string_view tracker_name);
+		bool AddTracker(MemoryTrackerId tracker_id, std::wstring_view tracker_name);
 		// Store the name of a tag set and append its spec, the return value is the same as the one of
 		// AddTag.
-		bool AddTagSet(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name);
+		bool AddTagSet(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name);
 
 		// Find the spec of the id by walking the blocks of the tags. Nullptr is returned when the id is
 		// invalid or when the trace does not declare it. The pointer stays valid until the next tag is
@@ -177,6 +178,7 @@ export namespace UEBabyPram::InsightParser
 		// block is created otherwise. The characters which do not fit into one block are cut off, because
 		// the characters of a name are always a slice of one block.
 		std::u8string_view StoreString(std::u8string_view string);
+		std::u8string_view StoreString(std::wstring_view string);
 
 		std::pmr::unsynchronized_pool_resource resource;
 		// The blocks of the characters, they own the characters of every name of the manager.

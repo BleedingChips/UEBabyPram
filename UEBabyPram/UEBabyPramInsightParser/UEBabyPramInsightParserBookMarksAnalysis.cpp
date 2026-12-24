@@ -44,28 +44,31 @@ namespace UEBabyPram::InsightParser
 			const TCHAR* BookmarkFile = nullptr;
 			int32 BookmarkLine = EventData.GetValue<int32>("Line");
 
-			FAnsiStringView file_name;
-			EventData.GetString("FileName", file_name);
+			FString FileName;
+			EventData.GetString("FileName", FileName);
 
-			FWideStringView format_string_w;
+			FString FormatString;
 
-			if (file_name.Len() > 0)
+			if (FileName.Len() > 0)
 			{
-				EventData.GetString("FormatString", format_string_w);
+				EventData.GetString("FormatString", FormatString);
 			}
 			else {
 				auto file_name_str = reinterpret_cast<const ANSICHAR*>(EventData.GetAttachment());
-				file_name = file_name_str;
-				format_string_w = reinterpret_cast<const TCHAR*>(EventData.GetAttachment() + strlen(file_name_str) + 1);
+				FileName = file_name_str;
+				FormatString = reinterpret_cast<const TCHAR*>(EventData.GetAttachment() + strlen(file_name_str) + 1);
 			}
+
+			FStringView FileNameView = FileName;
+			FStringView FormatStringView = FormatString;
 
 			Parser.OnBookMarksSpec(
 				static_cast<int64>(BookmarkPoint),
 				BookmarkLine,
-				file_name.GetData(),
-				file_name.Len(),
-				format_string_w.GetData(),
-				format_string_w.Len()
+				FileNameView.GetData(),
+				FileNameView.Len(),
+				FormatStringView.GetData(),
+				FormatStringView.Len()
 			);
 
 			break;

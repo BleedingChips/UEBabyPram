@@ -69,17 +69,17 @@ namespace UEBabyPram::InsightFilter
 		return IsEventNameMatched(*matcher, name);
 	}
 
-	void MemoryTagSearchParser::OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name)
+	void MemoryTagSearchParser::OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name)
 	{
 		memory_tags_manager.AddTag(tag_id, parent_id, tag_set_id, tag_name);
 	}
 
-	void MemoryTagSearchParser::OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::u8string_view tracker_name)
+	void MemoryTagSearchParser::OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::wstring_view tracker_name)
 	{
 		memory_tags_manager.AddTracker(tracker_id, tracker_name);
 	}
 
-	void MemoryTagSearchParser::OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name)
+	void MemoryTagSearchParser::OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name)
 	{
 		memory_tags_manager.AddTagSet(tag_set_id, tag_set_name);
 	}

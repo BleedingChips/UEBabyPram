@@ -31,24 +31,19 @@ export namespace UEBabyPram::InsightFilter
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		virtual bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
-		virtual void StartAsyncLoading(DurationSec time) override;
-		virtual void SuspendAsyncLoading(DurationSec time) override;
-		virtual void ResumeAsyncLoading(DurationSec time) override;
+		virtual void OnLoadingAsyncState(DurationSec time, UEBabyPram::InsightParser::LoadingAsyncState state) override;
 		virtual void OnPackageSummary(
 			AsyncPackageID package,
 			LinkerID linker,
-			std::u8string_view name_18,
-			std::wstring_view name_32,
+			std::wstring_view name,
 			std::uint32_t total_header_size,
 			std::uint32_t import_count,
 			std::uint32_t export_count,
 			std::int32_t priority
 		) override;
-		virtual void OnNewLinker(LinkerID linker) override;
-		virtual void OnDestoryLinker(LinkerID linker) override;
-		virtual void OnClassInfo(ClassInfoID class_info, std::u8string_view class_name, std::wstring_view class_name_32) override;
-		virtual void OnBatchIssued(BatchID batch_id, DurationSec time) override;
-		virtual void OnBatchResolved(BatchID batch_id, DurationSec time, std::uint64_t total_size) override;
+		virtual void OnLoadingLinkerState(LinkerID linker, UEBabyPram::InsightParser::LoadingLinkerState state) override;
+		virtual void OnLoadingClassInfo(ClassInfoID class_info, std::wstring_view class_name) override;
+		virtual void OnLoadingBatchState(BatchID batch_id, DurationSec time, std::uint64_t total_size, UEBabyPram::InsightParser::LoadingBatchState state) override;
 
 	protected:
 

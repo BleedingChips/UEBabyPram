@@ -132,7 +132,7 @@ namespace TraceServices
 		{
 			uint64 Cycle = EventData.GetValue<uint64>("Cycle");
 			double Time = Context.EventTime.AsSeconds(Cycle);
-			Parser.StartAsyncLoading(Time);
+			Parser.OnLoadingAsyncState(Time, UEBabyPram::InsightParser::LoadingAsyncState::Started);
 			break;
 		}
 
@@ -140,7 +140,7 @@ namespace TraceServices
 		{
 			uint64 Cycle = EventData.GetValue<uint64>("Cycle");
 			double Time = Context.EventTime.AsSeconds(Cycle);
-			Parser.SuspendAsyncLoading(Time);
+			Parser.OnLoadingAsyncState(Time, UEBabyPram::InsightParser::LoadingAsyncState::Suspended);
 			break;
 		}
 
@@ -148,7 +148,7 @@ namespace TraceServices
 		{
 			uint64 Cycle = EventData.GetValue<uint64>("Cycle");
 			double Time = Context.EventTime.AsSeconds(Cycle);
-			Parser.ResumeAsyncLoading(Time);
+			Parser.OnLoadingAsyncState(Time, UEBabyPram::InsightParser::LoadingAsyncState::Resumed);
 			break;
 		}
 
@@ -156,23 +156,19 @@ namespace TraceServices
 		{
 			uint64 AsyncPackagePtr = EventData.GetValue<uint64>("AsyncPackage");
 			uint64 LinkerPtr = EventData.GetValue<uint64>("Linker");
-			FAnsiStringView StringView8;
-			FStringView StringView32;
-			if (!EventData.GetString("Name", StringView8))
-			{
-				EventData.GetString("Name", StringView32);
-			}
+			FString Name;
+			EventData.GetString("Name", Name);
 			uint32 TotalHeaderSize = EventData.GetValue<uint32>("TotalHeaderSize");
 			uint32 ImportCount = EventData.GetValue<uint32>("ImportCount");
 			uint32 ExportCount = EventData.GetValue<uint32>("ExportCount");
 			int32 Priority = EventData.GetValue<int32>("Priority", 0);  // added in UE 5.4
-			Parser.OnPackageSummary(
+			FStringView NameView = Name;
+			
+			Parser.OnLoadingPackageSummary(
 				AsyncPackagePtr,
 				LinkerPtr,
-				StringView8.GetData(),
-				StringView8.Len(),
-				StringView32.GetData(),
-				StringView32.Len(),
+				NameView.GetData(),
+				NameView.Len(),
 				TotalHeaderSize,
 				ImportCount,
 				ExportCount,
@@ -740,14 +736,14 @@ namespace TraceServices
 		case RouteId_NewLinker:
 		{
 			uint64 LinkerPtr = EventData.GetValue<uint64>("Linker");
-			Parser.OnNewLinker(LinkerPtr);
+			Parser.OnLoadingLinkerState(LinkerPtr, UEBabyPram::InsightParser::LoadingLinkerState::New);
 			break;
 		}
 
 		case RouteId_DestroyLinker:
 		{
 			uint64 LinkerPtr = EventData.GetValue<uint64>("Linker");
-			Parser.OnDestoryLinker(LinkerPtr);
+			Parser.OnLoadingLinkerState(LinkerPtr, UEBabyPram::InsightParser::LoadingLinkerState::Destroyed);
 			break;
 		}
 		/*
@@ -876,13 +872,10 @@ namespace TraceServices
 		case RouteId_ClassInfo:
 		{
 			uint64 ClassPtr = EventData.GetValue<uint64>("Class");
-			FAnsiStringView ClassName8;
-			FStringView ClassName32;
-			if (!EventData.GetString("Name", ClassName8))
-			{
-				EventData.GetString("Name", ClassName32);
-			}
-			Parser.OnClassInfo(ClassPtr, ClassName8.GetData(), ClassName8.Len(), ClassName32.GetData(), ClassName32.Len());
+			FString ClassName;
+			EventData.GetString("Name", ClassName);
+			FStringView ClassNameView = ClassName;
+			Parser.OnLoadingClassInfo(ClassPtr, ClassNameView.GetData(), ClassNameView.Len());
 			break;
 		}
 
@@ -891,7 +884,7 @@ namespace TraceServices
 			uint64 Cycle = EventData.GetValue<uint64>("Cycle");
 			double Time = Context.EventTime.AsSeconds(Cycle);
 			uint64 BatchId = EventData.GetValue<uint64>("BatchId");
-			Parser.OnBatchIssued(BatchId, Time);
+			Parser.OnLoadingBatchState(BatchId, Time, 0, UEBabyPram::InsightParser::LoadingBatchState::Issued);
 			break;
 		}
 
@@ -901,7 +894,7 @@ namespace TraceServices
 			double Time = Context.EventTime.AsSeconds(Cycle);
 			uint64 BatchId = EventData.GetValue<uint64>("BatchId");
 			uint64 TotalSize = EventData.GetValue<uint64>("TotalSize");
-			Parser.OnBatchResolved(BatchId, Time, TotalSize);
+			Parser.OnLoadingBatchState(BatchId, Time, TotalSize, UEBabyPram::InsightParser::LoadingBatchState::Resolved);
 			break;
 		}
 		/*

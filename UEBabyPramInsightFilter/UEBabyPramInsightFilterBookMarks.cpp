@@ -106,16 +106,16 @@ namespace UEBabyPram::InsightFilter
 		return re2::RE2::FullMatch(utf8_text, *query.chain.matcher);
 	}
 
-	void BookMarksParser::OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::u8string_view file_name, std::wstring_view format_string)
+	void BookMarksParser::OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::wstring_view file_name, std::wstring_view format_string)
 	{
 		BookMarkSpec spec{ &resource };
 		spec.id = book_marks_id;
 		spec.line = book_marks_line;
-		spec.file_name.assign(file_name.begin(), file_name.end());
 		spec.format_string_wide.assign(format_string.begin(), format_string.end());
 
-		// The format string of the trace is wide, the report is UTF-8, so it is converted once when the spec arrives
-		// instead of once for every line of the report.
+		// The names of the trace are wide and the report is UTF-8, so both strings are converted once when the spec
+		// arrives instead of once for every line of the report.
+		Potato::Encode::UnicodeEncoder<wchar_t, char8_t>::EncodeTo(file_name, std::back_inserter(spec.file_name));
 		Potato::Encode::UnicodeEncoder<wchar_t, char8_t>::EncodeTo(format_string, std::back_inserter(spec.format_string));
 
 		spec_indices.try_emplace(book_marks_id, specs.size());

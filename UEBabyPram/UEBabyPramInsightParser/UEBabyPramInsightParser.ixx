@@ -81,6 +81,21 @@ export namespace UEBabyPram::InsightParser
 		friend struct ParserInterface;
 	};
 
+	struct MetaDataWrapper
+	{
+		void Test() { BaseParser::TestMetaData(format, data, meta_data_len); }
+		MetaDataWrapper(MetaDataWrapper const&) = default;
+	private:
+		MetaDataWrapper(MetaDataFormat format, uint8 const* data, std::size_t meta_data_len)
+			: format(format), data(data), meta_data_len(meta_data_len) {
+		}
+		MetaDataFormat format; 
+		uint8 const* data; 
+		std::size_t meta_data_len;
+
+		friend struct ParserInterface;
+	};
+
 	struct ParserInterface : private BaseParser
 	{
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override { return false; }
@@ -100,34 +115,23 @@ export namespace UEBabyPram::InsightParser
 		virtual	void AllAnalyzeDone() override;
 		virtual bool IsThreadRequired(ThreadID thread_id) const { return true; }
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const { return true; }
-		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name) {}
-		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::u8string_view tracker_name) {}
-		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name) {}
+		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name) {}
+		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::wstring_view tracker_name) {}
+		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name) {}
 		virtual void OnMemoryTagSnap(MemoryTagSnapView snap_view) {}
-		virtual void OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::u8string_view file_name, std::wstring_view format_string) {}
+		virtual void OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::wstring_view file_name, std::wstring_view format_string) {}
 		virtual void OnBookMarks(BookMarksId book_marks_id, DurationSec time, std::span<std::uint8_t const> data, std::uint32_t call_stack_id) {}
 		// The asset loading callbacks: the raw BaseParser callbacks convert the ids and the names before they
 		// forward here, so the parsers which analyze the loading work with the typed ids and string views.
-		virtual void StartAsyncLoading(DurationSec time) {}
-		virtual void SuspendAsyncLoading(DurationSec time) {}
-		virtual void ResumeAsyncLoading(DurationSec time) {}
-		virtual void OnPackageSummary(
-			AsyncPackageID package,
-			LinkerID linker,
-			std::u8string_view name_18,
-			std::wstring_view name_32,
-			std::uint32_t total_header_size,
-			std::uint32_t import_count,
-			std::uint32_t export_count,
-			std::int32_t priority
-		) {}
-		virtual void OnNewLinker(LinkerID linker) {}
+		virtual void OnLoadingAsyncState(DurationSec time, LoadingAsyncState state) {}
+		virtual void OnPackageSummary(AsyncPackageID package, LinkerID linker, std::wstring_view name, std::uint32_t total_header_size, std::uint32_t import_count, std::uint32_t export_count, std::int32_t priority) {}
+		virtual void OnLoadingLinkerState(LinkerID linker, LoadingLinkerState state) {}
 		virtual void OnDestoryLinker(LinkerID linker) {}
-		virtual void OnClassInfo(ClassInfoID class_info, std::u8string_view class_name, std::wstring_view class_name_32) {}
-		virtual void OnBatchIssued(BatchID batch_id, DurationSec time) {}
+		virtual void OnLoadingClassInfo(ClassInfoID class_info, std::wstring_view class_name_32) {}
+		virtual void OnLoadingBatchState(BatchID batch_id, DurationSec time, std::uint64_t total_size, LoadingBatchState state) {}
 		virtual void OnBatchResolved(BatchID batch_id, DurationSec time, std::uint64_t total_size) {}
 		static std::wstring_view CoverStringView(wchar_t const* ScopeName, std::size_t ScopeNameLen);
-
+		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) { wrapper.Test(); }
 		struct CPUEventInfo
 		{
 			EventID id;
@@ -156,90 +160,43 @@ export namespace UEBabyPram::InsightParser
 			OnBookMarks(BookMarksId{ book_marks_id }, DurationSec{ time }, std::span<std::uint8_t const>{ data, data_length }, call_stack_id);
 		}
 
-		virtual void StartAsyncLoading(double time) override
+		virtual void OnLoadingAsyncState(double time, LoadingAsyncState state) override
 		{
-			StartAsyncLoading(DurationSec{ time });
+			OnLoadingAsyncState(DurationSec{ time }, state);
 		}
 
-		virtual void SuspendAsyncLoading(double time) override
+		virtual void OnLoadingPackageSummary(uint64 package, uint64 linker, wchar_t const* name, uint32 name_len, uint32 total_header_size, uint32 import_count, uint32 export_count, int32 priority) override
 		{
-			SuspendAsyncLoading(DurationSec{ time });
+			OnPackageSummary(AsyncPackageID{ package }, LinkerID{ linker }, CoverStringView(name, name_len), total_header_size, import_count, export_count, priority);
 		}
 
-		virtual void ResumeAsyncLoading(double time) override
+		virtual void OnLoadingLinkerState(uint64 linker, LoadingLinkerState state) override
 		{
-			ResumeAsyncLoading(DurationSec{ time });
+			OnLoadingLinkerState(LinkerID{ linker }, state);
 		}
 
-		virtual void OnPackageSummary(
-			uint64 package,
-			uint64 linker,
-			char const* name_18,
-			uint32 name_18_length,
-			wchar_t const* name_32,
-			uint32 name_32_length,
-			uint32 total_header_size,
-			uint32 import_count,
-			uint32 export_count,
-			int32 priority
-		) override
+		virtual void OnLoadingClassInfo(uint64 class_info, wchar_t const* class_name, uint32 class_name_len) override
 		{
-			OnPackageSummary(
-				AsyncPackageID{ package },
-				LinkerID{ linker },
-				std::u8string_view{ reinterpret_cast<char8_t const*>(name_18), name_18_length },
-				CoverStringView(name_32, name_32_length),
-				total_header_size,
-				import_count,
-				export_count,
-				priority
-			);
-		}
-
-		virtual void OnNewLinker(uint64 linker) override
-		{
-			OnNewLinker(LinkerID{ linker });
-		}
-
-		virtual void OnDestoryLinker(uint64 linker) override
-		{
-			OnDestoryLinker(LinkerID{ linker });
-		}
-
-		virtual void OnClassInfo(
-			uint64 class_info,
-			char const* class_name,
-			uint32 class_name_len,
-			wchar_t const* class_name32,
-			uint32 class_name32_len
-		) override
-		{
-			OnClassInfo(
+			OnLoadingClassInfo(
 				ClassInfoID{ class_info },
-				std::u8string_view{ reinterpret_cast<char8_t const*>(class_name), class_name_len },
-				CoverStringView(class_name32, class_name32_len)
+				CoverStringView(class_name, class_name_len)
 			);
 		}
-
-		virtual void OnBatchIssued(uint64 batch_id, double time) override
+		
+		virtual void OnLoadingBatchState(uint64 batch_id, double time, uint64 total_size, LoadingBatchState state)
 		{
-			OnBatchIssued(BatchID{ batch_id }, DurationSec{ time });
+			OnLoadingBatchState(BatchID{ batch_id }, DurationSec{ time }, total_size, state);
 		}
 
-		virtual void OnBatchResolved(uint64 batch_id, double time, uint64 total_size) override
+		virtual void OnBookMarksSpec(uint64 book_marks_id, int32 book_marks_line, wchar_t const* file_name, std::size_t file_name_len, wchar_t const* format_string, std::size_t format_string_len) override
 		{
-			OnBatchResolved(BatchID{ batch_id }, DurationSec{ time }, total_size);
-		}
-
-		virtual void OnBookMarksSpec(uint64 book_marks_id, int32 book_marks_line, char const* file_name, std::size_t file_name_len, wchar_t const* format_string, std::size_t format_string_len) override
-		{
-			OnBookMarksSpec(static_cast<int64>(book_marks_id), book_marks_line, std::u8string_view{ reinterpret_cast<char8_t const*>(file_name), file_name_len }, std::wstring_view{ format_string, format_string_len });
+			OnBookMarksSpec(static_cast<int64>(book_marks_id), book_marks_line, CoverStringView(file_name, file_name_len), CoverStringView(format_string, format_string_len));
 		}
 		
 		virtual void OnCPUEventDiscovered(uint32_t space_id, wchar_t const* event_name, std::size_t event_name_len, wchar_t const* file, std::size_t file_name_len, std::size_t line) override
 		{
 			return OnCPUEventDiscovered(
-				EventID{ space_id }, std::wstring_view{ event_name, event_name_len }, std::wstring_view{ file, file_name_len }, line
+				EventID{ space_id }, CoverStringView(event_name, event_name_len), CoverStringView(file, file_name_len), line
 			);
 		}
 
@@ -252,51 +209,52 @@ export namespace UEBabyPram::InsightParser
 
 		virtual ParserThreadTimeLine* GetThreadTimeLine(uint32 thread_id) override;
 
-		virtual void AddMetaDataLayout(uint32 event_id, uint8 const* data) override { 
+		virtual void AddMetaDataLayout(uint32 event_id, uint8 const* data) override {
 			OnMetaDataSpecDiscoved(EventID{ event_id }, MetaDataLayoutWrapper{ static_cast<void const*>(data) });
 		}
 
 		//virtual void SetMetadataSpec(uint32 event_id, uint32 metadata_space_id) override {}
 		virtual bool IsThreadRequired(uint32 thread_id) const override { return IsThreadRequired(ThreadID(thread_id)); }
 		virtual bool IsThreadResuiredSystemId(uint32 thread_system_id) const override { return IsThreadRequired(ThreadSystemID{thread_system_id}); }
-		//virtual uint32 AddMetaData(uint32 event_id, MetaDataFormat format, uint8 const* data, std::size_t meta_data_len, uint32 thread_id) override;
+		virtual void AddMetaData(uint32 event_id, uint32 MetaDataID, MetaDataFormat format, uint8 const* data, std::size_t meta_data_len, uint32 thread_id) override
+		{
+			OnMetaData(EventID{ event_id }, MetaDataID, MetaDataWrapper{ format, data, meta_data_len }, ThreadID{thread_id});
+		}
 		//virtual void SetMetadata(uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 TimerId, uint32 ThreadId) override;
 		virtual void ContextSwitchEvent(uint32 thread_id, uint32 active_core, double active_start_time, double active_end_time) override {
 			return ContextSwitchEvent(ThreadSystemID{ thread_id }, active_core, Potato::Misc::IndexSpan<DurationSec>{DurationSec{ active_start_time }, DurationSec{ active_end_time }});
 		}
 
 		virtual void OnThreadDiscovered(uint32 thread_id, uint32 thread_system_id, char const* thread_name, std::size_t thread_name_len) override;
-		virtual void OnMemoryTagsSpecId(int64 tag_id, int64 parent_id, int32 tag_set_id, char const* name, std::size_t name_count) override
+		virtual void OnMemoryTagsSpecId(int64 tag_id, int64 parent_id, int32 tag_set_id, wchar_t const* name, std::size_t name_count) override
 		{
-			return OnMemoryTagSpecId(MemoryTagId{ tag_id }, MemoryTagId{ parent_id }, MemoryTagSetId{tag_set_id}, std::u8string_view{ reinterpret_cast<char8_t const*>(name), name_count });
+			return OnMemoryTagSpecId(MemoryTagId{ tag_id }, MemoryTagId{ parent_id }, MemoryTagSetId{tag_set_id}, CoverStringView(name, name_count));
 		}
-		virtual void OnMemoryTrackerSpec(int32 tracker_id, char const* name, std::size_t name_count) override 
+		virtual void OnMemoryTrackerSpec(int32 tracker_id, wchar_t const* name, std::size_t name_count) override 
 		{
-			return OnMemoryTrackerSpec(MemoryTrackerId{tracker_id}, std::u8string_view{ reinterpret_cast<char8_t const*>(name), name_count });
+			return OnMemoryTrackerSpec(MemoryTrackerId{tracker_id}, CoverStringView(name, name_count));
 		};
-		virtual void OnMemoryTagSetSpec(int32 tag_set_id, char const* name, std::size_t name_count) override 
+		virtual void OnMemoryTagSnap(int32 tracker_id, double time, int64 const* tags, uint32 const* tags32, std::size_t tag_count, int64 const* sampled_value, std::size_t sampled_value_count)
 		{
-			return OnMemoryTagSetSpec(MemoryTagSetId{tag_set_id}, std::u8string_view{ reinterpret_cast<char8_t const*>(name), name_count });
-		};
-		virtual void OnMemoryTagSnap(int32 tracker_id, double time, int64 const* tags, std::size_t tag_count, int64 const* sampled_value, std::size_t sampled_value_count)
-		{
-			MemoryTagSnapView view{
-				MemoryTrackerId{tracker_id},
-				DurationSec{time},
-				std::span<std::int64_t const>{tags, tag_count},
-				std::span<int64 const>{sampled_value, sampled_value_count}
-			};
-			return OnMemoryTagSnap(view);
-		};
-		virtual void OnMemoryTagSnap(int32 tracker_id, double time, uint32 const* tags, std::size_t tag_count, int64 const* sampled_value, std::size_t sampled_value_count)
-		{
-			MemoryTagSnapView view{
-				MemoryTrackerId{tracker_id},
-				DurationSec{time},
-				std::span<std::uint32_t const>{tags, tag_count},
-				std::span<int64 const>{sampled_value, sampled_value_count}
-			};
-			return OnMemoryTagSnap(view);
+			if (tags != nullptr)
+			{
+				MemoryTagSnapView view{
+					MemoryTrackerId{tracker_id},
+					DurationSec{time},
+					std::span<std::int64_t const>{tags, tag_count},
+					std::span<int64 const>{sampled_value, sampled_value_count}
+				};
+				return OnMemoryTagSnap(view);
+			}
+			else {
+				MemoryTagSnapView view{
+					MemoryTrackerId{tracker_id},
+					DurationSec{time},
+					std::span<std::uint32_t const>{tags32, tag_count},
+					std::span<int64 const>{sampled_value, sampled_value_count}
+				};
+				return OnMemoryTagSnap(view);
+			}
 		};
 		
 		struct TimeLineTuple

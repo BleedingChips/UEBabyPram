@@ -120,6 +120,33 @@ namespace UEBabyPram::InsightParser
 		return false;
 	}
 
+	void BaseParser::TestMetaData(MetaDataFormat format, uint8 const* meta_data, uint32 meta_data_len)
+	{
+		if (format == MetaDataFormat::CborData)
+		{
+			FMemoryReaderView MemoryReader(TArrayView<uint8 const>{meta_data, static_cast<int>(meta_data_len)});
+			FCborReader CborReader(&MemoryReader, ECborEndianness::StandardCompliant);
+			FCborContext CborContext;
+			while (CborReader.ReadNext(CborContext))
+			{
+				auto MajorType = CborContext.MajorType();
+				switch (MajorType)
+				{
+					case ECborCode::TextString:
+					{
+						FString Field = CborContext.AsString();
+						wchar_t const* FieldData = *Field;
+						volatile int i = 0;
+						break;
+					}
+				}
+				volatile int i2 = 0;
+			}
+			volatile int i = 0;
+		}
+		
+		
+	}
 
 	bool BaseParser::EnumMetaDataSpace(uint8 const* Data, void (*Function)(void*, wchar_t const*, uint32, MetaDataSpaceType), void* Object)
 	{

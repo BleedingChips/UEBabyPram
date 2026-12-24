@@ -142,9 +142,9 @@ export namespace UEBabyPram::InsightFilter
 		// Store the tag, the tracker and the tag set in the manager of the memory specs, which keeps the association of
 		// the id and the name of the spec, and the parent tag and the tag set of a tag. The same id is only stored once,
 		// the spec which is stored first is kept.
-		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name) override;
-		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::u8string_view tracker_name) override;
-		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name) override;
+		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name) override;
+		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::wstring_view tracker_name) override;
+		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name) override;
 		// Accumulate every tag of the snapshot which the queries select, see the comment of the parser: the tracker is
 		// selected by the Thread condition, the tag by the chain, and the time point by the time condition.
 		virtual void OnMemoryTagSnap(MemoryTagSnapView snap_view) override;

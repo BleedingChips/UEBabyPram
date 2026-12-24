@@ -1,6 +1,7 @@
 module UEBabyPramInsightParserMemoryTagsManager;
 
 import UEBabyPramInsightParser;
+import Potato;
 import std;
 
 namespace UEBabyPram::InsightParser
@@ -58,7 +59,19 @@ namespace UEBabyPram::InsightParser
 		return std::u8string_view{ block->characters.data(), size };
 	}
 
-	bool MemoryTagsManager::AddTag(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name)
+	std::u8string_view MemoryTagsManager::StoreString(std::wstring_view string)
+	{
+		if (string.empty())
+		{
+			return {};
+		}
+
+		std::u8string utf8;
+		Potato::Encode::UnicodeEncoder<wchar_t, char8_t>::EncodeTo(string, std::back_inserter(utf8));
+		return StoreString(std::u8string_view{ utf8 });
+	}
+
+	bool MemoryTagsManager::AddTag(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name)
 	{
 		// An id which is not valid can not be referenced by a sample, so it is not stored. The spec of an id
 		// which is already stored is kept, so the id is only stored once.
@@ -89,7 +102,7 @@ namespace UEBabyPram::InsightParser
 		return true;
 	}
 
-	bool MemoryTagsManager::AddTracker(MemoryTrackerId tracker_id, std::u8string_view tracker_name)
+	bool MemoryTagsManager::AddTracker(MemoryTrackerId tracker_id, std::wstring_view tracker_name)
 	{
 		if (!tracker_id || Contains(trackers, tracker_id))
 		{
@@ -104,7 +117,7 @@ namespace UEBabyPram::InsightParser
 		return true;
 	}
 
-	bool MemoryTagsManager::AddTagSet(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name)
+	bool MemoryTagsManager::AddTagSet(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name)
 	{
 		if (!tag_set_id || Contains(tag_sets, tag_set_id))
 		{

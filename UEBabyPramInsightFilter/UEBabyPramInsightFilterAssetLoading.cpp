@@ -59,29 +59,33 @@ namespace UEBabyPram::InsightFilter
 		return true;
 	}
 
-	void AssetLoadingParser::StartAsyncLoading(DurationSec time)
+	void AssetLoadingParser::OnLoadingAsyncState(DurationSec time, UEBabyPram::InsightParser::LoadingAsyncState state)
 	{
-		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [StartAsyncLoading] time={:.6f}s">(printer, time.count());
-	}
+		std::wstring_view state_name;
+		switch (state)
+		{
+		case LoadingAsyncState::Started:
+			state_name = L"StartAsyncLoading";
+			break;
+		case LoadingAsyncState::Suspended:
+			state_name = L"SuspendAsyncLoading";
+			break;
+		case LoadingAsyncState::Resumed:
+			state_name = L"ResumeAsyncLoading";
+			break;
+		default:
+			state_name = L"UnknownAsyncLoading";
+			break;
+		}
 
-	void AssetLoadingParser::SuspendAsyncLoading(DurationSec time)
-	{
 		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [SuspendAsyncLoading] time={:.6f}s">(printer, time.count());
-	}
-
-	void AssetLoadingParser::ResumeAsyncLoading(DurationSec time)
-	{
-		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [ResumeAsyncLoading] time={:.6f}s">(printer, time.count());
+		Potato::Log::LogTo<L"    [{}] time={:.6f}s">(printer, state_name, time.count());
 	}
 
 	void AssetLoadingParser::OnPackageSummary(
 		AsyncPackageID package,
 		LinkerID linker,
-		std::u8string_view name_18,
-		std::wstring_view name_32,
+		std::wstring_view name,
 		std::uint32_t total_header_size,
 		std::uint32_t import_count,
 		std::uint32_t export_count,
@@ -89,12 +93,11 @@ namespace UEBabyPram::InsightFilter
 	)
 	{
 		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [PackageSummary] package={} linker={} name_18=<{}> name_32=<{}> total_header_size={} import_count={} export_count={} priority={}">(
+		Potato::Log::LogTo<L"    [PackageSummary] package={} linker={} name=<{}> total_header_size={} import_count={} export_count={} priority={}">(
 			printer,
 			package.id,
 			linker.id,
-			name_18,
-			name_32,
+			name,
 			total_header_size,
 			import_count,
 			export_count,
@@ -102,43 +105,60 @@ namespace UEBabyPram::InsightFilter
 		);
 	}
 
-	void AssetLoadingParser::OnNewLinker(LinkerID linker)
+	void AssetLoadingParser::OnLoadingLinkerState(LinkerID linker, UEBabyPram::InsightParser::LoadingLinkerState state)
 	{
+		std::wstring_view state_name;
+		switch (state)
+		{
+		case LoadingLinkerState::New:
+			state_name = L"NewLinker";
+			break;
+		case LoadingLinkerState::Destroyed:
+			state_name = L"DestroyLinker";
+			break;
+		default:
+			state_name = L"UnknownLinker";
+			break;
+		}
+
 		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [NewLinker] linker={}">(printer, linker.id);
+		Potato::Log::LogTo<L"    [{}] linker={}">(printer, state_name, linker.id);
 	}
 
-	void AssetLoadingParser::OnDestoryLinker(LinkerID linker)
+	void AssetLoadingParser::OnLoadingClassInfo(ClassInfoID class_info, std::wstring_view class_name)
 	{
 		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [DestroyLinker] linker={}">(printer, linker.id);
-	}
-
-	void AssetLoadingParser::OnClassInfo(ClassInfoID class_info, std::u8string_view class_name, std::wstring_view class_name_32)
-	{
-		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [ClassInfo] class_info={} class_name=<{}> class_name_32=<{}>">(
+		Potato::Log::LogTo<L"    [ClassInfo] class_info={} class_name=<{}>">(
 			printer,
 			class_info.id,
-			class_name,
-			class_name_32
+			class_name
 		);
 	}
 
-	void AssetLoadingParser::OnBatchIssued(BatchID batch_id, DurationSec time)
+	void AssetLoadingParser::OnLoadingBatchState(BatchID batch_id, DurationSec time, std::uint64_t total_size, UEBabyPram::InsightParser::LoadingBatchState state)
 	{
 		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [BatchIssued] batch={} time={:.6f}s">(printer, batch_id.id, time.count());
-	}
-
-	void AssetLoadingParser::OnBatchResolved(BatchID batch_id, DurationSec time, std::uint64_t total_size)
-	{
-		AssetLoadingReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [BatchResolved] batch={} time={:.6f}s total_size={}">(
-			printer,
-			batch_id.id,
-			time.count(),
-			total_size
-		);
+		switch (state)
+		{
+		case LoadingBatchState::Issued:
+			Potato::Log::LogTo<L"    [BatchIssued] batch={} time={:.6f}s">(printer, batch_id.id, time.count());
+			break;
+		case LoadingBatchState::Resolved:
+			Potato::Log::LogTo<L"    [BatchResolved] batch={} time={:.6f}s total_size={}">(
+				printer,
+				batch_id.id,
+				time.count(),
+				total_size
+			);
+			break;
+		default:
+			Potato::Log::LogTo<L"    [UnknownBatchState] batch={} time={:.6f}s total_size={}">(
+				printer,
+				batch_id.id,
+				time.count(),
+				total_size
+			);
+			break;
+		}
 	}
 }

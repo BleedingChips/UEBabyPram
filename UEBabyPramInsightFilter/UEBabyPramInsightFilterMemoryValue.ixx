@@ -145,9 +145,9 @@ export namespace UEBabyPram::InsightFilter
 
 		// Store the tag, the tracker and the tag set in the manager of the memory specs, which keeps the association of the
 		// id and the name of the spec, and the parent tag and the tag set of a tag.
-		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::u8string_view tag_name) override;
-		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::u8string_view tracker_name) override;
-		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::u8string_view tag_set_name) override;
+		virtual void OnMemoryTagSpecId(MemoryTagId tag_id, MemoryTagId parent_id, MemoryTagSetId tag_set_id, std::wstring_view tag_name) override;
+		virtual void OnMemoryTrackerSpec(MemoryTrackerId tracker_id, std::wstring_view tracker_name) override;
+		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name) override;
 		// Collect every sample of the tags which the queries select, see the comment of the parser.
 		virtual void OnMemoryTagSnap(MemoryTagSnapView snap_view) override;
 		// The report resolves the id of every tag and of every tracker to its name, and it reports the value which the

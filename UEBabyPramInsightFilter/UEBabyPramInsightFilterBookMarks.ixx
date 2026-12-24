@@ -58,7 +58,7 @@ export namespace UEBabyPram::InsightFilter
 		BookMarksParser(Config config = {});
 
 		// Store every bookmark spec which the trace declares, the text of the events is decoded by them.
-		virtual void OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::u8string_view file_name, std::wstring_view format_string) override;
+		virtual void OnBookMarksSpec(int64 book_marks_id, int32 book_marks_line, std::wstring_view file_name, std::wstring_view format_string) override;
 
 		// Store the bookmark event when the query selects its time and its decoded text.
 		virtual void OnBookMarks(BookMarksId book_marks_id, DurationSec time, std::span<std::uint8_t const> data, std::uint32_t call_stack_id) override;

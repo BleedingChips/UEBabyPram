@@ -66,12 +66,13 @@ namespace UEBabyPram::InsightParser
 			const int64 TagId = EventData.GetValue<int64>("TagId");
 			const int64 ParentId = EventData.GetValue<int64>("ParentId");
 			const uint8 TagSetId = EventData.GetValue<uint8>("TagSetId"); // added in UE 5.6
-			FAnsiStringView AnsiStringView;
-			EventData.GetString("Name", AnsiStringView);
+			FString Name;
+			EventData.GetString("Name", Name);
 			//FString Name = FTraceAnalyzerUtils::LegacyAttachmentString<TCHAR>("Name", Context);
 			//FProviderEditScopeLock _(*Provider);
 			//Provider->AddTagSpec(TagId, Name, ParentId, (FMemoryTagSetId)TagSetId);
-			Parser.OnMemoryTagsSpecId(TagId, ParentId, TagSetId, AnsiStringView.GetData(), AnsiStringView.Len());
+			FStringView NameView = Name;
+			Parser.OnMemoryTagsSpecId(TagId, ParentId, TagSetId, NameView.GetData(), NameView.Len());
 		}
 		break;
 		case RouteId_TrackerSpec:
@@ -80,9 +81,10 @@ namespace UEBabyPram::InsightParser
 			//FString Name = FTraceAnalyzerUtils::LegacyAttachmentString<ANSICHAR>("Name", Context);
 			//FProviderEditScopeLock _(*Provider);
 			//Provider->AddTrackerSpec((FMemoryTrackerId)TrackerId, Name);
-			FAnsiStringView AnsiStringView;
-			EventData.GetString("Name", AnsiStringView);
-			Parser.OnMemoryTrackerSpec(TrackerId, AnsiStringView.GetData(), AnsiStringView.Len());
+			FString Name;
+			EventData.GetString("Name", Name);
+			FStringView NameView = Name;
+			Parser.OnMemoryTrackerSpec(TrackerId, NameView.GetData(), NameView.Len());
 		}
 		break;
 		case RouteId_TagSetSpec: // added in UE 5.6
@@ -92,9 +94,10 @@ namespace UEBabyPram::InsightParser
 			//EventData.GetString("Name", Name);
 			//FProviderEditScopeLock _(*Provider);
 			//Provider->AddTagSetSpec((FMemoryTagSetId)TagSetId, Name);
-			FAnsiStringView AnsiStringView;
-			EventData.GetString("Name", AnsiStringView);
-			Parser.OnMemoryTagSetSpec(TagSetId, AnsiStringView.GetData(), AnsiStringView.Len());
+			FString Name;
+			EventData.GetString("Name", Name);
+			FStringView NameView = Name;
+			Parser.OnMemoryTagSetSpec(TagSetId, NameView.GetData(), NameView.Len());
 		}
 		break;
 		case RouteId_TagValue:
@@ -147,13 +150,13 @@ namespace UEBabyPram::InsightParser
 			*/
 			if (Tags.GetData() != nullptr)
 			{
-				Parser.OnMemoryTagSnap(TrackerId, Time, Tags.GetData(), Tags.Num(), Samples.GetData(), Samples.Num());
+				Parser.OnMemoryTagSnap(TrackerId, Time, Tags.GetData(), nullptr, Tags.Num(), Samples.GetData(), Samples.Num());
 			}
 			else {
 				const TArrayReader<uint32>& Tags32 = EventData.GetArray<uint32>("Tags");
 				if (Tags32.GetData() != nullptr)
 				{
-					Parser.OnMemoryTagSnap(TrackerId, Time, Tags32.GetData(), Tags32.Num(), Samples.GetData(), Samples.Num());
+					Parser.OnMemoryTagSnap(TrackerId, Time, nullptr, Tags32.GetData(), Tags32.Num(), Samples.GetData(), Samples.Num());
 				}
 			}
 		}

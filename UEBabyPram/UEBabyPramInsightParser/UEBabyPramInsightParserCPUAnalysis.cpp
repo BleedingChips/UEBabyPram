@@ -245,6 +245,7 @@ namespace UEBabyPram::InsightParser
 
 		case RouteId_Metadata:
 		{
+			const uint32 ThreadId = Context.ThreadInfo.GetId();
 			uint32 MetadataId = Context.EventData.GetValue<uint32>("Id");
 			uint32 SpecId = Context.EventData.GetValue<uint32>("SpecId");
 			auto Metadata = EventData.GetArrayView<uint8>("Metadata");
@@ -253,7 +254,7 @@ namespace UEBabyPram::InsightParser
 				Parser.AddMetaData(SpecId, MetadataId, MetaDataFormat::CborData,
 					Metadata.GetData(),
 					Metadata.NumBytes(),
-					TraceServices::FTraceAnalyzerUtils::GetThreadIdField(Context)
+					ThreadId
 				);
 			}
 
@@ -440,7 +441,7 @@ namespace UEBabyPram::InsightParser
 							CborWriter.WriteValue(false);
 						}
 
-						Parser.AddMetaData(CoroutineTimerId, 0, MetaDataFormat::CborData, CborData.GetData(), CborData.Num(), ThreadState.ThreadId);
+						Parser.AddMetaData(CoroutineTimerId, UINT32_MAX, MetaDataFormat::CborData, CborData.GetData(), CborData.Num(), ThreadState.ThreadId);
 
 						FEventScopeState& ScopeState = ThreadState.ScopeStack.AddDefaulted_GetRef();
 						ScopeState.StartCycle = ActualCycle;

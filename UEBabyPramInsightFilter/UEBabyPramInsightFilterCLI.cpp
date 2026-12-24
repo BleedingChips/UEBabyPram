@@ -156,9 +156,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       only, not the id or the call stack.
 
   -al, --asset_loading
-      Print every async asset loading event as a raw callback line: Start/Suspend/ResumeAsyncLoading,
-      PackageSummary, NewLinker/DestroyLinker, ClassInfo and BatchIssued/BatchResolved. The ids are
-      reported with their typed id values and the names with their UTF-8/wide string views. The
+      Print every async asset loading event as a raw callback line: OnLoadingAsyncState,
+      OnPackageSummary, OnLoadingLinkerState, OnLoadingClassInfo and OnLoadingBatchState. The
+      ids are reported with their typed id values and the names with their wide string views. The
       statistics and the dependency graph are not built yet.
 
   -mdt, --metadata_test
