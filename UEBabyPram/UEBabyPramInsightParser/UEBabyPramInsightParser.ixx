@@ -143,7 +143,7 @@ export namespace UEBabyPram::InsightParser
 			std::string_view thread_name;
 		};
 
-		virtual void OnMetaDataSpaceDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)  {}
+		virtual void OnMetaDataSpecDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)  {}
 
 		std::optional<CPUEventInfo> GetCPUEventInfo(EventID event_id) const;
 		std::optional<ThreadInfo> GetThreadInfo(ThreadID thread_id) const;
@@ -253,7 +253,7 @@ export namespace UEBabyPram::InsightParser
 		virtual ParserThreadTimeLine* GetThreadTimeLine(uint32 thread_id) override;
 
 		virtual void AddMetaDataLayout(uint32 event_id, uint8 const* data) override { 
-			OnMetaDataSpaceDiscoved(EventID{ event_id }, MetaDataLayoutWrapper{ static_cast<void const*>(data) });
+			OnMetaDataSpecDiscoved(EventID{ event_id }, MetaDataLayoutWrapper{ static_cast<void const*>(data) });
 		}
 
 		//virtual void SetMetadataSpec(uint32 event_id, uint32 metadata_space_id) override {}

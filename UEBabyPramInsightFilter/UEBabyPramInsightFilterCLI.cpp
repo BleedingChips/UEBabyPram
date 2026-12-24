@@ -162,7 +162,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       statistics and the dependency graph are not built yet.
 
   -mdt, --metadata_test
-      Test parser which only requests ParserRequireFlag::META_DATA. It prints every metadata space
+                               Test parser which only requests ParserRequireFlag::META_DATA. It prints every metadata spec
       description with its EventID and all entries of the layout: Name, NameFormat, Format and the
       Field names.
 
@@ -187,8 +187,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
                                The order of the -es events: mean_duration, mean_exclude_time,
                                max_duration or max_exclude_time, default is max_duration.
   -meoc, --max_event_output_count <count>
-                               How many events -es reports per query, ordered by the mean duration from the
-                               largest one, 0 for no limit, default is 100000.
+                               How many events -es reports per query, ordered by -esr, 0 for no limit,
+                               default is 10000.
   -esd, --event_stat_detailed  Collect the detailed -es statistics: the median and the standard
                                deviation of the duration, the duration histogram and the counts of
                                the occurrences inside one game frame. Off by default.

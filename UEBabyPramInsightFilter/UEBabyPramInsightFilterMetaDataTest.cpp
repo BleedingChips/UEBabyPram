@@ -4,6 +4,7 @@ module UEBabyPramInsightFilterMetaDataTest;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightFilterMetaDataLayout;
 import Potato;
 import std;
 
@@ -36,7 +37,6 @@ namespace UEBabyPram::InsightFilter
 
 	MetaDataTestParser::MetaDataTestParser(Config config)
 		: resource(InsightParser::DefaultPoolOptions, config.resource)
-		, report(&resource)
 	{
 	}
 
@@ -45,46 +45,53 @@ namespace UEBabyPram::InsightFilter
 		return flag == ParserRequireFlag::META_DATA;
 	}
 
-	void MetaDataTestParser::OnMetaDataSpaceDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)
+	void MetaDataTestParser::OnMetaDataSpecDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)
 	{
-		MetaDataTestReportPrinter printer{ report };
-		Potato::Log::LogTo<L"    [MetaDataSpace] EventID:<{}>">(printer, event_id.id);
-
-		if (!wrapper)
-		{
-			Potato::Log::LogTo<L"        <No Layout>">(printer);
-			return;
-		}
-
-		bool const enumerated = wrapper.Enum([&](std::wstring_view text, MetaDataLayoutWrapper::MetaDataSpaceType type) {
-			std::wstring_view type_name;
-			switch (type)
-			{
-			case MetaDataLayoutWrapper::MetaDataSpaceType::Name:
-				type_name = L"Name";
-				break;
-			case MetaDataLayoutWrapper::MetaDataSpaceType::NameFormat:
-				type_name = L"NameFormat";
-				break;
-			case MetaDataLayoutWrapper::MetaDataSpaceType::Format:
-				type_name = L"Format";
-				break;
-			case MetaDataLayoutWrapper::MetaDataSpaceType::Field:
-				type_name = L"Field";
-				break;
-			}
-
-			Potato::Log::LogTo<L"        {}:<{}>">(printer, type_name, text);
-		});
-
-		if (!enumerated)
-		{
-			Potato::Log::LogTo<L"        <Failed To Enumerate>">(printer);
-		}
+		metadata_layout.Add(event_id, wrapper);
 	}
 
 	bool MetaDataTestParser::PrintToLog(Potato::Log::LogPrinter& printer)
 	{
+		std::pmr::wstring report(&resource);
+		MetaDataTestReportPrinter report_printer{ report };
+		for (EventID event_id : metadata_layout.GetEventIDs())
+		{
+			Potato::Log::LogTo<L"    [MetaDataSpace] EventID:<{}>">(report_printer, event_id.id);
+
+			MetaDataLayout::Layout const* layout = metadata_layout.Find(event_id);
+			if (layout == nullptr)
+			{
+				continue;
+			}
+
+			for (auto const& entry : layout->entries)
+			{
+				std::wstring_view type_name;
+				switch (entry.type)
+				{
+				case MetaDataLayout::MetaDataSpaceType::Name:
+					type_name = L"Name";
+					break;
+				case MetaDataLayout::MetaDataSpaceType::NameFormat:
+					type_name = L"NameFormat";
+					break;
+				case MetaDataLayout::MetaDataSpaceType::Format:
+					type_name = L"Format";
+					break;
+				case MetaDataLayout::MetaDataSpaceType::Field:
+					type_name = L"Field";
+					break;
+				}
+
+				std::wstring text;
+				Potato::Encode::UnicodeEncoder<char8_t, wchar_t>::EncodeTo(
+					entry.text,
+					std::back_inserter(text)
+				);
+				Potato::Log::LogTo<L"        {}:<{}>">(report_printer, type_name, std::wstring_view{ text });
+			}
+		}
+
 		OutputLog<L"MetaDataTestParser Output:">(printer);
 		OutputLog<L"{}">(printer, std::wstring_view{ report });
 		return true;

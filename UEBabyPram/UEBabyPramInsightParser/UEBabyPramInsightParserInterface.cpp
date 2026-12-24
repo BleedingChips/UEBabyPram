@@ -84,11 +84,14 @@ namespace UEBabyPram::InsightParser
 			}
 		}
 
-		context_wrapper.FlushAndEndAsync();
-
 		engine.End();
 
+		// The parser sets its own completion markers in AllAnalyzeDone and waits for its tasks to drain before the
+		// task context is terminated. The parser also completes the remaining stack trees in AllAnalyzeDone, so the
+		// task context must still be alive at that point.
 		parser.AllAnalyzeDone();
+
+		context_wrapper.FlushAndEndAsync();
 		
 	}
 
