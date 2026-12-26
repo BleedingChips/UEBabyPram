@@ -164,7 +164,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -mdt, --metadata_test
                                Test parser which only requests ParserRequireFlag::META_DATA. It prints every metadata spec
       description with its EventID and all entries of the layout: Name, NameFormat, Format and the
-      Field names.
+      Field names, and every metadata record received by OnMetaData with its EventID, the Name and
+      Format of the layout of the EventID, MetaDataID, ThreadID, DataFormat and every field with its
+      type and value.
 
   --all_samples
       Split the time range which -mv selects into -mvp equal segments and report the four points

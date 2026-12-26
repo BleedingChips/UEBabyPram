@@ -1,12 +1,12 @@
 module;
 
-module UEBabyPramInsightFilterMetaDataLayout;
+module UEBabyPramInsightParserMetaDataLayout;
 
 import UEBabyPramInsightParser;
 import Potato;
 import std;
 
-namespace UEBabyPram::InsightFilter
+namespace UEBabyPram::InsightParser
 {
 	bool MetaDataLayout::Add(EventID event_id, Wrapper wrapper)
 	{
@@ -92,5 +92,15 @@ namespace UEBabyPram::InsightFilter
 
 		block.used += encoded.target_space;
 		return std::u8string_view{ target, encoded.target_space };
+	}
+
+	MetaDataLayout::FormatResult MetaDataLayout::TryFormtToString(EventID event_id, MetaDataWrapper wrapper, std::span<char8_t> out_string) const
+	{
+		auto layout = Find(event_id);
+		if (layout != nullptr)
+		{
+			//if(wrapper)
+		}
+		return {};
 	}
 }

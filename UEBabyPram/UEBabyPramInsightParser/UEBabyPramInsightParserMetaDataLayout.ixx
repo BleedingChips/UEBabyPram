@@ -1,12 +1,12 @@
 module;
 
-export module UEBabyPramInsightFilterMetaDataLayout;
+export module UEBabyPramInsightParserMetaDataLayout;
 
 import UEBabyPramInsightParser;
 import Potato;
 import std;
 
-export namespace UEBabyPram::InsightFilter
+export namespace UEBabyPram::InsightParser
 {
 	// The metadata layouts which the parser receives from the metadata spec callbacks. Every event id maps to one
 	// layout, and the layout keeps the metadata space entries in the order in which they were enumerated. The strings
@@ -17,7 +17,7 @@ export namespace UEBabyPram::InsightFilter
 	public:
 		using EventID = UEBabyPram::InsightParser::EventID;
 		using Wrapper = UEBabyPram::InsightParser::MetaDataLayoutWrapper;
-		using MetaDataSpaceType = Wrapper::MetaDataSpaceType;
+		using MetaDataSpaceType = UEBabyPram::InsightParser::MetaDataSpaceType;
 
 		static constexpr std::size_t block_character_count = 4096;
 
@@ -43,6 +43,26 @@ export namespace UEBabyPram::InsightFilter
 		std::span<EventID const> GetEventIDs() const { return event_ids; }
 		std::size_t GetBlockCount() const { return blocks.size(); }
 
+		enum class FormatState : std::uint8_t
+		{
+			Done,
+			NotEnoughSpace,
+			InvalidFormat,
+			NoRequiredEventId,
+			UnknowError
+		};
+
+		struct FormatResult
+		{
+			FormatState state = FormatState::UnknowError;
+
+			// Done Means Used Size, NotEnoughSpace Means Required Size.
+			std::size_t size = 0;
+			operator bool() const { return state == FormatState::Done; }
+		};;
+
+		FormatResult TryFormtToString(EventID id, MetaDataWrapper wrapper, std::span<char8_t> out_string) const;
+
 	private:
 		struct Block
 		{
@@ -60,4 +80,6 @@ export namespace UEBabyPram::InsightFilter
 		std::unordered_map<EventID, Layout> layouts;
 		std::vector<EventID> event_ids;
 	};
+
+
 }

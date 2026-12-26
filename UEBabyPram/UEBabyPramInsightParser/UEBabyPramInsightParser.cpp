@@ -181,6 +181,63 @@ namespace UEBabyPram::InsightParser
 		);
 	}
 
+	bool MetaDataWrapper::ForeachValue(Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)> func) const
+	{
+		return BaseParser::ForeachMetaData(
+			format,
+			data,
+			meta_data_len,
+			[](void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType type, void const* DataPtr, uint32 ArrayLen) -> bool {
+				return (*static_cast<Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)>*>(Object))(
+					Index, std::u8string_view{ reinterpret_cast<char8_t const*>(Name), NameLen }, MetaDataValueWrapper{ type, DataPtr, ArrayLen }
+					);
+			},
+			&func
+		);
+	}
+
+	std::span<double const> MetaDataValueWrapper::AsDouble() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::Double)
+		{
+			return std::span(static_cast<double const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+	std::span<std::int64_t const> MetaDataValueWrapper::AsInt64() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::Int64)
+		{
+			return std::span(static_cast<std::int64_t const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+	std::span<std::uint64_t const> MetaDataValueWrapper::AsUInt64() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::UInt64)
+		{
+			return std::span(static_cast<std::uint64_t const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+	std::span<wchar_t const> MetaDataValueWrapper::AsString() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::WideString)
+		{
+			return std::span(static_cast<wchar_t const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+
+	std::span<bool const> MetaDataValueWrapper::AsBool() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::Bool)
+		{
+			return std::span(static_cast<bool const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+
 	/*
 	void ParserInterface::SetMetadata(uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 TimerId, uint32 ThreadId)
 	{

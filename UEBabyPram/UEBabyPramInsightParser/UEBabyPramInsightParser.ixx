@@ -18,6 +18,9 @@ export import UEBabyPramInsightParserMemoryTagSnapView;
 export namespace UEBabyPram::InsightParser
 {
 	using UEBabyPram::InsightParser::DataResourceInterface;
+	using UEBabyPram::InsightParser::MetaDataFormat;
+	using UEBabyPram::InsightParser::MetaDataSpaceType;
+	using UEBabyPram::InsightParser::MetaDataValueType;
 
 
 	struct DcomentWrapper : public UEBabyPram::InsightParser::DataResourceInterface
@@ -63,7 +66,6 @@ export namespace UEBabyPram::InsightParser
 	};
 
 	struct MetaDataLayoutWrapper {
-		using MetaDataSpaceType = BaseParser::MetaDataSpaceType;
 		
 		using EnumFunction = Potato::TMP::FunctionRef<void(std::wstring_view, MetaDataSpaceType)>;
 
@@ -81,10 +83,30 @@ export namespace UEBabyPram::InsightParser
 		friend struct ParserInterface;
 	};
 
+	struct MetaDataValueWrapper
+	{
+		MetaDataValueType value_type = MetaDataValueType::UnSupport;
+		void const* data_ptr;
+		std::size_t array_count;
+
+		operator bool() const { return value_type != MetaDataValueType::UnSupport; }
+
+		std::span<double const> AsDouble() const;
+		std::span<std::int64_t const> AsInt64() const;
+		std::span<std::uint64_t const> AsUInt64() const;
+		std::span<wchar_t const> AsString() const;
+		std::span<bool const> AsBool() const;
+	};
+
 	struct MetaDataWrapper
 	{
-		void Test() { BaseParser::TestMetaData(format, data, meta_data_len); }
+
 		MetaDataWrapper(MetaDataWrapper const&) = default;
+		MetaDataFormat FormatType() const { return format; }
+		using MetaDataValueType = UEBabyPram::InsightParser::MetaDataValueType;
+
+		bool ForeachValue(Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)> func) const;
+
 	private:
 		MetaDataWrapper(MetaDataFormat format, uint8 const* data, std::size_t meta_data_len)
 			: format(format), data(data), meta_data_len(meta_data_len) {
@@ -131,7 +153,7 @@ export namespace UEBabyPram::InsightParser
 		virtual void OnLoadingBatchState(BatchID batch_id, DurationSec time, std::uint64_t total_size, LoadingBatchState state) {}
 		virtual void OnBatchResolved(BatchID batch_id, DurationSec time, std::uint64_t total_size) {}
 		static std::wstring_view CoverStringView(wchar_t const* ScopeName, std::size_t ScopeNameLen);
-		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) { wrapper.Test(); }
+		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) {}
 		struct CPUEventInfo
 		{
 			EventID id;

@@ -68,6 +68,24 @@ namespace UEBabyPram::InsightParser
 		Max,
 	};
 
+	enum class MetaDataSpaceType : uint32
+	{
+		Name,
+		NameFormat,
+		Format,
+		Field,
+	};
+
+	enum class MetaDataValueType : uint8
+	{
+		Int64 = 0,
+		UInt64,
+		Double,
+		WideString,
+		Bool,
+		UnSupport,
+	};
+
 	struct BaseParser
 	{
 		using LoadingAsyncState = UEBabyPram::InsightParser::LoadingAsyncState;
@@ -104,15 +122,43 @@ namespace UEBabyPram::InsightParser
 		virtual void OnLoadingClassInfo(uint64 class_info, wchar_t const* name, uint32 name_len) {}
 		virtual void OnLoadingBatchState(uint64 batch_id, double time, uint64 total_size, LoadingBatchState state) {}
 		
-		enum class MetaDataSpaceType : uint32
-		{
-			Name,
-			NameFormat,
-			Format,
-			Field,
-		};
-		
 		static bool EnumMetaDataSpace(uint8 const* Data, void (*Function)(void*, wchar_t const*, uint32, MetaDataSpaceType), void *Object);
+
+		static bool ForeachMetaData(
+			MetaDataFormat Format,
+			uint8 const* Data,
+			uint32 DataLen,
+			bool (*ForeachFunc) (void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType Type, void const* DataPtr, uint32 DataLen),
+			void* ForeachObject
+		);
+
+
+		/*
+		static bool EnumMetaData(
+			MetaDataFormat Format,
+			uint8 const* Data,
+			uint32 DataLen,
+			uint32 Index,
+			void (*OutputFunction) (void* Object, char const* Name, uint32 NameLen, void const* Data, uint32 DataLen),
+			void* OutputObject,
+			uint8 const*& NextData,
+			uint32& NextLen,
+			uint32& NextIndex
+		);
+		*/
+		
+		
+		/*
+		bool FormatMetaData(
+			bool(*MetaDataLayout)(void* Object, MetaDataSpaceType Type, uint32 Index, wchar_t const*& OutString, uint32& OutStringLen),
+			void* MetaDataLayoutObject,
+			MetaDataFormat Format,
+			uint8 const* Data,
+			uint32 DataLen,
+			void (*OutputFunction) (void* Object, wchar_t const* OutString, uint32 OutStringLen),
+			void* OutputObject
+		);
+		*/
 	};
 
 	using AsyncFunctionT = bool(*)(void*);
