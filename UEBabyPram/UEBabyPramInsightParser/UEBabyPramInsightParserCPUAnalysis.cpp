@@ -45,7 +45,7 @@ namespace UEBabyPram::InsightParser
 		
 		Builder.RouteEvent(RouteId_EndThread, "CpuProfiler", "EndThread");
 
-		if (Parser.IsParserRequired(ParserRequireFlag::CPU_EVENT))
+		if (Parser.IsParserRequired(ParserRequireFlag::CPU_EVENT) || Parser.IsParserRequired(ParserRequireFlag::META_DATA))
 		{
 			Builder.RouteEvent(RouteId_EventBatchV3, "CpuProfiler", "EventBatchV3"); // added in UE 5.6
 			Builder.RouteEvent(RouteId_EventBatchV2, "CpuProfiler", "EventBatchV2"); // backward compatibility, added in UE 5.1, removed in 5.6
@@ -63,6 +63,7 @@ namespace UEBabyPram::InsightParser
 		// the metadata interface, so the route is also required when only the metadata is asked for.
 		if (
 			Parser.IsParserRequired(ParserRequireFlag::CPU_EVENT)
+			|| Parser.IsParserRequired(ParserRequireFlag::EVENT_SPEC)
 			|| Parser.IsParserRequired(ParserRequireFlag::META_DATA)
 			)
 		{
@@ -698,8 +699,17 @@ namespace UEBabyPram::InsightParser
 		FAnsiStringView NameStringView = Context.EventData.GetTypeInfo().GetName();
 		Parser.OnCPUScopeEventDiscovered(SpecId, NameStringView.GetData(), NameStringView.Len());
 
-
-
+		if (Parser.IsParserRequired(ParserRequireFlag::META_DATA))
+		{
+			Parser.AddMetaData(
+				SpecId,
+				0,
+				MetaDataFormat::EventData,
+				reinterpret_cast<uint8 const*>(&Context.EventData),
+				Context.EventData.GetSize(),
+				ThreadId
+			);
+		}
 		/*
 		uint32 TimerId;
 		Parser

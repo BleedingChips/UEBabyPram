@@ -82,7 +82,9 @@ namespace UEBabyPram::InsightParser
 		UInt64,
 		Double,
 		WideString,
+		ByteString,
 		Bool,
+		None,
 		UnSupport,
 	};
 
@@ -128,37 +130,38 @@ namespace UEBabyPram::InsightParser
 			MetaDataFormat Format,
 			uint8 const* Data,
 			uint32 DataLen,
-			bool (*ForeachFunc) (void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType Type, void const* DataPtr, uint32 DataLen),
+			bool (*ForeachFunc) (
+				void* Object,
+				uint32 const* Stack,
+				uint32 StackLen,
+				MetaDataValueType KeyType,
+				void const* KeyPtr,
+				uint32 KeyElementLen,
+				uint32 KeyArrayLen,
+				MetaDataValueType Type,
+				void const* DataPtr,
+				uint32 ElementLen,
+				uint32 ArrayLen
+			),
 			void* ForeachObject
 		);
 
+		// Serialize the metadata into the CBOR format. When Format is CborData, the data is handed to ResultFunction
+		// as it is. When Format is EventData and FieldFunction is null, the FEventData serializes itself. Otherwise
+		// FieldFunction supplies the field names in order and the values are read in the same order from the
+		// FEventData and written as ordered CBOR items manually. FieldFunction returns false when there is no field
+		// at the index.
+		static bool SerializeMetaData(
+			MetaDataFormat Format,
+			uint8 const* Data,
+			uint32 DataLen,
+			bool (*FieldFunction)(void* Object, MetaDataSpaceType Type, uint32 Index, char const*& Name, uint32& NameLen),
+			void* FieldObject,
+			void (*ResultFunction)(void* Object, uint8 const* data_ptr, uint32 data_len),
+			void* ResultObject
+		);
 
-		/*
-		static bool EnumMetaData(
-			MetaDataFormat Format,
-			uint8 const* Data,
-			uint32 DataLen,
-			uint32 Index,
-			void (*OutputFunction) (void* Object, char const* Name, uint32 NameLen, void const* Data, uint32 DataLen),
-			void* OutputObject,
-			uint8 const*& NextData,
-			uint32& NextLen,
-			uint32& NextIndex
-		);
-		*/
-		
-		
-		/*
-		bool FormatMetaData(
-			bool(*MetaDataLayout)(void* Object, MetaDataSpaceType Type, uint32 Index, wchar_t const*& OutString, uint32& OutStringLen),
-			void* MetaDataLayoutObject,
-			MetaDataFormat Format,
-			uint8 const* Data,
-			uint32 DataLen,
-			void (*OutputFunction) (void* Object, wchar_t const* OutString, uint32 OutStringLen),
-			void* OutputObject
-		);
-		*/
+
 	};
 
 	using AsyncFunctionT = bool(*)(void*);

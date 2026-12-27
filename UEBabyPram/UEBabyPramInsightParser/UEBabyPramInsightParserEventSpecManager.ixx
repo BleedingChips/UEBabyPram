@@ -7,7 +7,7 @@ import std;
 
 export namespace UEBabyPram::InsightParser
 {
-	struct SubEventSpecManager
+	struct EventSpecManager
 	{
 		// How many characters one block of the strings holds.
 		static constexpr std::size_t string_block_capacity = 1024 * 8;
@@ -31,25 +31,29 @@ export namespace UEBabyPram::InsightParser
 			operator bool() const { return id; }
 		};
 
-		SubEventSpecManager(Config config = {});
-		SubEventSpecManager(SubEventSpecManager const&) = delete;
-		SubEventSpecManager(SubEventSpecManager&&) = default;
-		~SubEventSpecManager();
+		EventSpecManager(Config config = {});
+		EventSpecManager(EventSpecManager const&) = delete;
+		EventSpecManager(EventSpecManager&& other);
+		~EventSpecManager();
 
-		// Store the name and the file of one event, false is returned when the event is already stored.
-		bool AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line);
-		bool AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line);
 		EventSpecView GetEventSpec(EventID id) const;
 
-		// Visit every stored event spec through the visitor, the order is unspecified.
-		// The string views of the visited EventSpecView point into the blocks of the strings, which are never
-		// moved, so they stay valid while the manager is alive.
+		// The name and the file of the interface are stored as they are, the characters are encoded into UTF-8
+		// while they are written into the blocks of the strings of the manager.
+		bool AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line);
+		bool AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line);
+
+		// Visit every event spec which is managed by this manager, the order is unspecified.
+		// The string views of the visited EventSpecView point into the blocks of the strings, so they stay
+		// valid while this manager is alive. The visitor runs while the manager is shared locked, so the
+		// visitor must not call back into this manager.
 		template<typename VisitorT>
 		void ForEachEvent(VisitorT&& visitor) const
 		{
-			for (auto block : sequential_spec_blocks)
+			std::shared_lock lock(spec_mutex);
+			for (SpecBlock const* block : front_spec_blocks)
 			{
-				for (auto& spec : block->specs)
+				for (auto const& spec : block->specs)
 				{
 					if (spec.id)
 					{
@@ -57,9 +61,19 @@ export namespace UEBabyPram::InsightParser
 					}
 				}
 			}
-			for (auto& random_block : random_spec_blocks)
+			for (auto const& item : middle_spec_blocks)
 			{
-				for (auto& spec : random_block.block->specs)
+				for (auto const& spec : item.second->specs)
+				{
+					if (spec.id)
+					{
+						visitor(spec);
+					}
+				}
+			}
+			for (SpecBlock const* block : back_spec_blocks)
+			{
+				for (auto const& spec : block->specs)
 				{
 					if (spec.id)
 					{
@@ -79,26 +93,19 @@ export namespace UEBabyPram::InsightParser
 			std::array<char8_t, string_block_capacity> characters;
 		};
 
-		// One block of the specs, it always begins at its aligned index, which means that the block of the spec
-		// index is the index divided by spec_block_capacity, and the spec inside the block is the remainder.
+		// One block of the specs, it always begins at its aligned block index, which means that the block of
+		// an event id is the id divided by spec_block_capacity, and the spec inside the block is the remainder.
 		struct SpecBlock
 		{
 			std::array<EventSpecView, spec_block_capacity> specs;
 		};
 
-		// One block of the random queue, which carries the index of the first spec of the block, so the block of
-		// an index is found without knowing which block the index belongs to.
-		struct RandomSpecBlock
-		{
-			SpecBlock* block = nullptr;
-			std::size_t begin_index = 0;
-		};
-
-		// Find the block which the spec index is in, or nullptr when the block is not created yet.
-		SpecBlock* FindSpecBlock(std::size_t index);
-		SpecBlock const* FindSpecBlock(std::size_t index) const;
-		// Create the block which the spec index is in, and put it into the queue which it belongs to.
-		SpecBlock* CreateSpecBlock(std::size_t index);
+		// Find the block which the block index is in, or nullptr when the block is not created yet.
+		SpecBlock* FindSpecBlock(std::size_t block_index);
+		SpecBlock const* FindSpecBlock(std::size_t block_index) const;
+		// Create the block of the block index and insert it into the front array, the back array or the middle map,
+		// so that the blocks stay ordered at the two ends and the blocks between them are kept in the map.
+		SpecBlock* CreateSpecBlock(std::size_t block_index);
 
 		// Allocate the slot of the spec of the id: the block of the id is created when it does not exist yet, and the
 		// slot is returned through the pointer. True is returned only when the spec is added for the first time, so
@@ -117,12 +124,16 @@ export namespace UEBabyPram::InsightParser
 		std::u8string_view WriteString(std::u8string_view string);
 
 		const bool need_file;
-		// The blocks of the specs whose ids follow each other from 0: the block of the spec index is the index
-		// divided by spec_block_capacity, so the block of an id is found without any search.
-		std::pmr::vector<SpecBlock*> sequential_spec_blocks;
-		// The blocks of the specs whose ids are not next to the last block of the sequential queue, every block
-		// carries the index which it begins at, so the block of an id is found by searching the blocks.
-		std::pmr::vector<RandomSpecBlock> random_spec_blocks;
+		// The ordered blocks at the front of the block index range, their block indices begin at
+		// front_begin_block and increase by one per element.
+		std::pmr::vector<SpecBlock*> front_spec_blocks;
+		std::size_t front_begin_block = 0;
+		// The ordered blocks at the back of the block index range, their block indices begin at
+		// back_begin_block and increase by one per element.
+		std::pmr::vector<SpecBlock*> back_spec_blocks;
+		std::size_t back_begin_block = 0;
+		// The blocks between the front and the back sequences, keyed by their block index.
+		std::pmr::map<std::size_t, SpecBlock*> middle_spec_blocks;
 		// The blocks of the characters, they own the characters of the strings of the events.
 		std::pmr::vector<StringBlock*> string_blocks;
 		// The block which is being written, it is where the next string is written into, and it is empty when no
@@ -134,53 +145,8 @@ export namespace UEBabyPram::InsightParser
 		std::size_t current_block_count = 0;
 		// The resource which the blocks of the characters are allocated from and freed to.
 		std::pmr::memory_resource* resource;
-	};
-
-	struct EventSpecManager
-	{
-
-		using EventSpecView = typename SubEventSpecManager::EventSpecView;
-
-		struct Config
-		{
-			bool need_file = true;
-			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-		};
-
-		EventSpecManager(Config config = {})
-			: events(
-				SubEventSpecManager::Config{ config.need_file, config.resource }
-			),
-			metadata_events(
-				SubEventSpecManager::Config{ false, config.resource }
-			)
-		{
-
-		}
-
-		EventSpecManager(EventSpecManager&&) = default;
-		EventSpecManager(EventSpecManager const&) = delete;
-
-		EventSpecView GetEventSpec(EventID id) const;
-
-		// The name and the file of the interface are stored as they are, the characters are encoded into UTF-8
-		// while they are written into the blocks of the strings of the manager of the events.
-		bool AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line);
-		bool AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line);
-
-		// Visit every event spec which is managed by this manager, the order is unspecified.
-		// The string views of the visited EventSpecView point into the blocks of the strings of the managers
-		// below, so they stay valid while this manager is alive.
-		template<typename VisitorT>
-		void ForEachEvent(VisitorT&& visitor) const
-		{
-			events.ForEachEvent(visitor);
-			metadata_events.ForEachEvent(visitor);
-		}
-
-	protected:
-
-		SubEventSpecManager events;
-		SubEventSpecManager metadata_events;
+		// Guards the spec storage. Writers (AddEvent) take it exclusively, readers (GetEventSpec, ForEachEvent)
+		// take it shared.
+		mutable std::shared_mutex spec_mutex;
 	};
 }

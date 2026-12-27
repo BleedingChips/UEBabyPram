@@ -20,7 +20,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 |------|------|------|
 | 默认 | 无 | 帧率分布 + 最长帧 + 帧内排除时间 |
 | 事件位置 | `-r <regex>` | 事件名 → 定义位置（`-mlc` 限数量） |
-| 事件统计 | `-es <query>` | 每个 query 的命中事件（按名分别统计或合并统计）：次数/总时长/均值 + Top Occurrence / Top Exclude Time；`-esd` 额外中位数/标准差/时长与 ExcludeTime 直方图/按帧调用次数；`-esr` 选择排序模式 |
+| 事件统计 | `-es <query>` | 每个 query 的命中事件（按名分别统计或合并统计）：次数/总时长/均值/标准差 + Top Occurrence / Top Exclude Time + Duration/ExcludeTime 固定分组分布（只打印存在的分组及百分比）；`-esr` 选择排序模式 |
 | Exclude 排行 | `-ex <query>` | 当前暂时禁用 |
 | 详细调用树 | `-ed <query>` | 命中 query 的栈树（`-mvc`/`-mnc`/`-md` 限制规模） |
 | 火焰图 | `-ef <query>` | 折叠火焰图，`-fs` 导出折叠栈文件 |
@@ -44,9 +44,8 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | `-a, --append <path>` | 报告追加到文件（与 `-o` 互斥） |
 | `-csv, --csv <path>` | 报告写 CSV（`-es`、`-ms`、`-mv`、默认模式） |
 | `-fs, --folded_stack <path>` | `-ef` 折叠栈输出 |
-| `-mlc` / `-tx` / `-dbc` | `-r` 位置数 / `-es` top 数 / `-es` 直方图桶数（默认 256 / 5 / 5） |
+| `-mlc` / `-tx` | `-r` 位置数 / `-es` top 数（默认 256 / 5） |
 | `-meoc` | `-es` 每个 query 按 `-esr` 排序后应打印的事件数，0=不限（默认 10000） |
-| `-esd` | `-es` 详细模式：额外统计中位数、标准差、时长直方图、按帧调用次数（默认关闭） |
 | `-esr <mode>` | `-es` 排序：`mean_duration` / `mean_exclude_time` / `max_duration` / `max_exclude_time`（默认 `max_duration`） |
 | `-mvc` / `-mnc` / `-md` | `-ed`/`-ef` 视图数（10）/ 每视图节点数（100，0=不限）/ 最大深度（8，0=不限） |
 | `-edf` | `-ed` 只打印 query 匹配的 EventID 节点；被省略的节点/路径用 `... (Not Matched)` 表示 |
@@ -111,12 +110,12 @@ Top ExcludeTime In Longgest Frame / In Top <mrf> Frames
 
 ```
 Name:<X>, Count:<?>, Total D:<?>, Mean D:<?>, Total E:<?>, Mean E:<?>
-<0..N> TName:<线程>, D:<?>, E:<?>, CS:<?>, TR: [b, e]
+<0..N> TName:<线程>, D:<?>, E:<?>, TR: [b, e]
 ```
 
-`D` 含子调用，`E` 不含（自耗时），`CS` 是自耗时里的非 CPU 时间。可多次给 `-es`，每个 query 独立统计。`-tx` 控制 Top 列表数量。事件按 `-esr` 排序，默认 `max_duration`；可选 `mean_duration` / `mean_exclude_time` / `max_exclude_time`。`-meoc` 限制每个 query 打印的事件数（默认 10000，0=不限）。非 merged 的 query 对每个匹配直接计数，不去重（同 id 的递归调用也会计入）；merged 的 `%(^regex^)`/`%%` 仍把嵌套匹配合并成最外层一次。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。默认不统计中位数、标准差、直方图与按帧调用次数；需要这些时加 `-esd`，此时统计行会多出 `Median D`/`Std D`/`Median E`/`Std E`，并打印 `GameFrame Statistics`、`Duration Distribution` 与 `ExcludeTime Distribution`。Top 列表包含 `Top <n> Longest Occurrence`（带 CS）与 `Top <n> Highest Exclude Time`（不带 CS）。
+`D` 含子调用，`E` 不含（自耗时）。可多次给 `-es`，每个 query 独立统计。`-tx` 控制 Top 列表数量。事件按 `-esr` 排序，默认 `max_duration`；可选 `mean_duration` / `mean_exclude_time` / `max_exclude_time`。`-meoc` 限制每个 query 打印的事件数（默认 10000，0=不限）。非 merged 的 query 对每个匹配直接计数，不去重（同 id 的递归调用也会计入）；merged 的 `%(^regex^)`/`%%` 仍把嵌套匹配合并成最外层一次。时间条件过滤的是**发生**：`[]` 要求事件整段落在范围内，`()` 相交即计。统计行始终包含 `Std D`/`Std E`，并打印 `Duration Distribution` 与 `ExcludeTime Distribution`：固定分组为 `[0, 0.01)ms`、`[0.01, 0.02)ms`、`[0.02, 0.05)ms`、`[0.05, 0.1)ms`、`[0.1, 0.2)ms`、`[0.2, 0.5)ms`、`[0.5, 1)ms`、`[1, 2)ms`、`[2, 5)ms` 等，只打印存在的分组并附带百分比；边界值去掉多余小数（0ms、0.01ms、200ms），达到 1 秒后按秒显示（2s）。Top 列表包含 `Top <n> Longest Occurrence` 与 `Top <n> Highest Exclude Time`。
 
-`-csv` 列默认：`QueryIndex, Event, Kind, OccurrenceCount, TotalD_ms, MeanD_ms, TotalE_ms, MeanE_ms, Query`；加 `-esd` 后中间多出 `MedianD_ms, StdD_ms`（`Kind` 为 `Name`/`Regex`，`Query` 是该行所属的 query 文本）。
+`-csv` 列：`QueryIndex, Event, Kind, OccurrenceCount, TotalD_ms, MeanD_ms, StdD_ms, TotalE_ms, MeanE_ms, StdE_ms, Query`（`Kind` 为 `Name`/`Regex`，`Query` 是该行所属的 query 文本）。
 
 ### `-ex` Exclude 排行
 

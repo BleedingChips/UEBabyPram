@@ -85,16 +85,21 @@ export namespace UEBabyPram::InsightParser
 
 	struct MetaDataValueWrapper
 	{
-		MetaDataValueType value_type = MetaDataValueType::UnSupport;
-		void const* data_ptr;
-		std::size_t array_count;
+		MetaDataValueType value_type = MetaDataValueType::None;
+		void const* data_ptr = nullptr;
+		std::uint32_t element_len = 0;
+		std::size_t array_count = 0;
 
-		operator bool() const { return value_type != MetaDataValueType::UnSupport; }
+		operator bool() const
+		{
+			return value_type != MetaDataValueType::None && value_type != MetaDataValueType::UnSupport;
+		}
 
 		std::span<double const> AsDouble() const;
 		std::span<std::int64_t const> AsInt64() const;
 		std::span<std::uint64_t const> AsUInt64() const;
 		std::span<wchar_t const> AsString() const;
+		std::span<std::uint8_t const> AsByteString() const;
 		std::span<bool const> AsBool() const;
 	};
 
@@ -102,15 +107,28 @@ export namespace UEBabyPram::InsightParser
 	{
 
 		MetaDataWrapper(MetaDataWrapper const&) = default;
-		MetaDataFormat FormatType() const { return format; }
-		using MetaDataValueType = UEBabyPram::InsightParser::MetaDataValueType;
-
-		bool ForeachValue(Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)> func) const;
-
-	private:
 		MetaDataWrapper(MetaDataFormat format, uint8 const* data, std::size_t meta_data_len)
 			: format(format), data(data), meta_data_len(meta_data_len) {
 		}
+		MetaDataFormat FormatType() const { return format; }
+		using MetaDataValueType = UEBabyPram::InsightParser::MetaDataValueType;
+
+		bool ForeachValue(Potato::TMP::FunctionRef<bool(
+			std::span<std::uint32_t const> stack,
+			MetaDataValueWrapper key,
+			MetaDataValueWrapper value
+		)> func) const;
+
+		// Serialize the metadata into CBOR and hand the result to ResultFunction, the same way as
+		// BaseParser::SerializeMetaData does with the format, the data and the length of this wrapper.
+		bool Serialize(
+			bool (*FieldFunction)(void* Object, MetaDataSpaceType Type, uint32 Index, char const*& Name, uint32& NameLen),
+			void* FieldObject,
+			void (*ResultFunction)(void* Object, uint8 const* data_ptr, uint32 data_len),
+			void* ResultObject
+		) const;
+
+	private:
 		MetaDataFormat format; 
 		uint8 const* data; 
 		std::size_t meta_data_len;

@@ -10,8 +10,8 @@ export namespace UEBabyPram::InsightParser
 {
 	// The metadata layouts which the parser receives from the metadata spec callbacks. Every event id maps to one
 	// layout, and the layout keeps the metadata space entries in the order in which they were enumerated. The strings
-	// are converted directly from wchar_t to UTF-8 and stored in blocks of 4096 UTF-8 characters; a string which does
-	// not fit into the remaining space of the current block starts a new block.
+	// are stored directly as wchar_t in blocks of 4096 wchar_t characters; a string which does not fit into the
+	// remaining space of the current block starts a new block.
 	class MetaDataLayout
 	{
 	public:
@@ -24,7 +24,7 @@ export namespace UEBabyPram::InsightParser
 		struct Entry
 		{
 			MetaDataSpaceType type = MetaDataSpaceType::Name;
-			std::u8string_view text;
+			std::wstring_view text;
 		};
 
 		struct Layout
@@ -56,25 +56,30 @@ export namespace UEBabyPram::InsightParser
 		{
 			FormatState state = FormatState::UnknowError;
 
-			// Done Means Used Size, NotEnoughSpace Means Required Size.
+			// Done Means the number of wide characters written, excluding the terminator.
 			std::size_t size = 0;
 			operator bool() const { return state == FormatState::Done; }
 		};;
 
-		FormatResult TryFormtToString(EventID id, MetaDataWrapper wrapper, std::span<char8_t> out_string) const;
+		FormatResult TryFormtToString(
+			EventID id,
+			MetaDataWrapper wrapper,
+			std::span<wchar_t> out_string,
+			std::pmr::memory_resource* resource = std::pmr::get_default_resource()
+		) const;
 
 	private:
 		struct Block
 		{
 			explicit Block(std::size_t capacity)
-				: data(std::make_unique<char8_t[]>(capacity)), capacity(capacity) {}
+				: data(std::make_unique<wchar_t[]>(capacity)), capacity(capacity) {}
 
-			std::unique_ptr<char8_t[]> data;
+			std::unique_ptr<wchar_t[]> data;
 			std::size_t capacity = 0;
 			std::size_t used = 0;
 		};
 
-		std::u8string_view StoreString(std::wstring_view text);
+		std::wstring_view StoreString(std::wstring_view text);
 
 		std::vector<std::unique_ptr<Block>> blocks;
 		std::unordered_map<EventID, Layout> layouts;

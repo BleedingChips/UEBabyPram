@@ -92,11 +92,9 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -es, --event_stat <query>
       The statistics of the chain element: the count, the total, the mean and the top occurrences
       (-tx). The events are ordered by -esr, which defaults to max_duration, and -meoc limits how
-      many of them are printed per query. The detailed fields (the median and the standard
-      deviation of the duration and the exclude time, both histograms and the counts of the
-      occurrences inside one game frame) are only collected with -esd, and -dbc sets the bucket
-      count of the histograms. The query may be given more than once, and every query keeps its
-      own statistics.
+      many of them are printed per query. The standard deviation of the duration and the exclude
+      time and both fixed-bucket histograms are always collected. The query may be given more than
+      once, and every query keeps its own statistics.
 
   -ex, --exclude_stat <query>
       Temporarily disabled.
@@ -165,8 +163,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
                                Test parser which only requests ParserRequireFlag::META_DATA. It prints every metadata spec
       description with its EventID and all entries of the layout: Name, NameFormat, Format and the
       Field names, and every metadata record received by OnMetaData with its EventID, the Name and
-      Format of the layout of the EventID, MetaDataID, ThreadID, DataFormat and every field with its
-      type and value.
+      Format of the layout of the EventID, MetaDataID, ThreadID, DataFormat, every field with its
+      type and value, and the metadata string formatted with the layout Format.
 
   --all_samples
       Split the time range which -mv selects into -mvp equal segments and report the four points
@@ -191,11 +189,6 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -meoc, --max_event_output_count <count>
                                How many events -es reports per query, ordered by -esr, 0 for no limit,
                                default is 10000.
-  -esd, --event_stat_detailed  Collect the detailed -es statistics: the median and the standard
-                               deviation of the duration, the duration histogram and the counts of
-                               the occurrences inside one game frame. Off by default.
-  -dbc, --duration_bucket_count <count>
-                               How many buckets the duration histogram of -es carries, default is 5.
   -mvc, --max_view_count <count>
                                How many of the longest stack trees -ed and -ef keep, default is 10.
                                Unlike -mnc and -md, 0 keeps no view at all, so the report is empty.
@@ -1020,32 +1013,6 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -meoc --max_event_output_count, use -h for detailed help">();
 					return -1;
 				}
-			}
-			else if (argv_string == "-dbc" || argv_string == "--duration_bucket_count")
-			{
-				if (i + 1 < argc)
-				{
-					std::size_t value = 0;
-					std::string_view sub_argv = argv[i + 1];
-					if (Format::DirectDeformat(sub_argv, value))
-					{
-						statistic_config.duration_bucket_count = value;
-						++i;
-					}
-					else {
-						Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-dbc --duration_bucket_count <count> : <{}> is not a valid count, use -h for detailed help">(sub_argv);
-						return -1;
-					}
-				}
-				else {
-					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -dbc --duration_bucket_count, use -h for detailed help">();
-					return -1;
-				}
-			}
-			else if (argv_string == "-esd" || argv_string == "--event_stat_detailed")
-			{
-				// The detailed statistics are off by default, the flag only turns them on.
-				statistic_config.detailed = true;
 			}
 			else if (argv_string == "-esr" || argv_string == "--event_stat_sort")
 			{

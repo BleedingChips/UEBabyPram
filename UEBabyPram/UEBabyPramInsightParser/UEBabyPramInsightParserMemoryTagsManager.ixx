@@ -17,7 +17,7 @@ export namespace UEBabyPram::InsightParser
 	// resolved to its name.
 	//
 	// The names are UTF-8 and are written into the blocks of block_capacity characters, and every kind of
-	// the spec is stored in the blocks of block_capacity specs, which is the layout of SubEventSpecManager:
+	// the spec is stored in the blocks of block_capacity specs, which is the layout of EventSpecManager:
 	// a block is only allocated when the last one is full, and a spec holds the views of its names instead
 	// of a copy, so the memory of a name is only taken once. The blocks of the names are never moved, so the
 	// views of the names stay valid while the manager is alive.

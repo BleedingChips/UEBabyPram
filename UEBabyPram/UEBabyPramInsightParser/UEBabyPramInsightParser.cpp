@@ -181,16 +181,56 @@ namespace UEBabyPram::InsightParser
 		);
 	}
 
-	bool MetaDataWrapper::ForeachValue(Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)> func) const
+	bool MetaDataWrapper::Serialize(
+		bool (*FieldFunction)(void* Object, MetaDataSpaceType Type, uint32 Index, char const*& Name, uint32& NameLen),
+		void* FieldObject,
+		void (*ResultFunction)(void* Object, uint8 const* data_ptr, uint32 data_len),
+		void* ResultObject
+	) const
+	{
+		return BaseParser::SerializeMetaData(
+			format,
+			data,
+			static_cast<uint32>(meta_data_len),
+			FieldFunction,
+			FieldObject,
+			ResultFunction,
+			ResultObject
+		);
+	}
+
+	bool MetaDataWrapper::ForeachValue(Potato::TMP::FunctionRef<bool(
+		std::span<std::uint32_t const> stack,
+		MetaDataValueWrapper key,
+		MetaDataValueWrapper value
+	)> func) const
 	{
 		return BaseParser::ForeachMetaData(
 			format,
 			data,
 			meta_data_len,
-			[](void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType type, void const* DataPtr, uint32 ArrayLen) -> bool {
-				return (*static_cast<Potato::TMP::FunctionRef<bool(std::size_t index, std::u8string_view name, MetaDataValueWrapper value)>*>(Object))(
-					Index, std::u8string_view{ reinterpret_cast<char8_t const*>(Name), NameLen }, MetaDataValueWrapper{ type, DataPtr, ArrayLen }
-					);
+			[](
+				void* Object,
+				uint32 const* Stack,
+				uint32 StackLen,
+				MetaDataValueType KeyType,
+				void const* KeyPtr,
+				uint32 KeyElementLen,
+				uint32 KeyArrayLen,
+				MetaDataValueType type,
+				void const* DataPtr,
+				uint32 ElementLen,
+				uint32 ArrayLen
+			) -> bool {
+				return (*static_cast<Potato::TMP::FunctionRef<bool(
+					std::span<std::uint32_t const> stack,
+					MetaDataValueWrapper key,
+					MetaDataValueWrapper value
+				)>*>(Object))(
+					std::span<std::uint32_t const>{ Stack, StackLen },
+					MetaDataValueWrapper{ KeyType, KeyPtr, KeyElementLen, KeyArrayLen },
+					MetaDataValueWrapper{ type, DataPtr, ElementLen, ArrayLen }
+				);
 			},
 			&func
 		);
@@ -225,6 +265,15 @@ namespace UEBabyPram::InsightParser
 		if (value_type == InsightParser::MetaDataValueType::WideString)
 		{
 			return std::span(static_cast<wchar_t const*>(data_ptr), array_count);
+		}
+		return {};
+	}
+
+	std::span<std::uint8_t const> MetaDataValueWrapper::AsByteString() const
+	{
+		if (value_type == InsightParser::MetaDataValueType::ByteString)
+		{
+			return std::span(static_cast<std::uint8_t const*>(data_ptr), array_count);
 		}
 		return {};
 	}

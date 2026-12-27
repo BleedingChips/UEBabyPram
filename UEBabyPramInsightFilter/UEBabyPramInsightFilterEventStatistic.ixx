@@ -43,7 +43,7 @@ export namespace UEBabyPram::InsightFilter
 	//   the recording stage together with the identity of the tree and its time range.
 	// - AsyncOrrcuenceFunction() consumes the occurrence storages of the queue into a local statistic map of the
 	//   recording task. When the local map carries more than local_statistic_merge_threshold entries, the task tries
-	//   to take the statistics lock: if it succeeds the local map is merged into the shared statistics, otherwise
+	//   to take the directory lock: if it succeeds the local map is merged into the shared statistics, otherwise
 	//   the task keeps accumulating. The remaining local map is merged when the task stops.
 	//
 	// Every stage is one primary task and several secondary tasks, and both of the stages are scheduled once: the
@@ -58,10 +58,9 @@ export namespace UEBabyPram::InsightFilter
 	// never collapsed or deduplicated: every match which the query system reports is one occurrence. The matches of two
 	// queries are never compared.
 	//
-	// An occurrence is accumulated into the count, the total duration and the total exclude time, and into the stored
-	// durations and time ranges which the median, the standard deviation, the histogram, the game frame statistics and
-	// the top N (Config::top_count) longest occurrences are built from in AllAnalyzeDone(). The durations, the time
-	// ranges and the frames of the game thread are only collected when Config::detailed is set.
+	// An occurrence is accumulated into the count, the total duration and the total exclude time. The running standard
+	// deviation and the fixed-bucket histograms of the duration and the exclude time are updated in constant memory,
+	// and the top N (Config::top_count) longest occurrences are kept.
 	struct EventStatisticParser : public Parser
 	{
 		enum class SortMode
@@ -81,13 +80,7 @@ export namespace UEBabyPram::InsightFilter
 			std::vector<EventQuery> queries;
 			// How many of the longest occurrences of every event name are kept, 0 for none.
 			std::size_t top_count = 5;
-			// Whether the detailed statistics are collected: the median, the standard deviation, the histogram and
-			// the counts of the occurrences inside one game frame. The report leaves them out when they are not.
-			bool detailed = false;
 			std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-			// How many buckets the histogram of the duration of the single occurrence carries, it is only built when
-			// the count of the occurrences of an event is greater than top_count.
-			std::size_t duration_bucket_count = 5;
 			// How many events of a query the report prints, ordered by Config::sort_mode from the largest one. 0 prints
 			// every event.
 			std::size_t max_output_count = 10000;
@@ -98,6 +91,35 @@ export namespace UEBabyPram::InsightFilter
 			std::optional<std::filesystem::path> csv_path;
 		};
 
+		// The fixed upper bounds, in milliseconds, of the duration and exclude-time histograms. The buckets are
+		// [0, 0.01), [0.01, 0.02), [0.02, 0.05), [0.05, 0.1), [0.1, 0.2), [0.2, 0.5), [0.5, 1), [1, 2), ...; the last
+		// bucket collects every value at or above the final finite bound.
+		static constexpr std::array<double, 35> distribution_bucket_upper_ms{
+			0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+			1.0, 2.0, 5.0, 10.0, 20.0, 50.0,
+			100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+			10000.0, 20000.0, 50000.0, 100000.0, 200000.0, 500000.0,
+			1000000.0, 2000000.0, 5000000.0, 10000000.0, 20000000.0, 50000000.0,
+			100000000.0, 200000000.0, 500000000.0, 1000000000.0,
+			std::numeric_limits<double>::infinity()
+		};
+		static constexpr std::size_t distribution_bucket_count = distribution_bucket_upper_ms.size();
+
+		static std::size_t GetDistributionBucket(DurationSec value)
+		{
+			double const milliseconds = value.count() * 1000.0;
+			auto ite = std::upper_bound(
+				distribution_bucket_upper_ms.begin(),
+				distribution_bucket_upper_ms.end(),
+				milliseconds
+			);
+			if (ite == distribution_bucket_upper_ms.end())
+			{
+				return distribution_bucket_count - 1;
+			}
+			return static_cast<std::size_t>(ite - distribution_bucket_upper_ms.begin());
+		}
+
 		// One of the longest occurrences of an event name, with what the report tells about it.
 		struct TopEventOccurrence
 		{
@@ -106,17 +128,11 @@ export namespace UEBabyPram::InsightFilter
 			std::size_t depth = 0;
 			// The duration of the occurrence without the time spent in the child events.
 			DurationSec exclude_time = DurationSec::zero();
-			// The time which the thread spent out of the CPU in the time range of the occurrence, it is built in
-			// AllAnalyzeDone(), when the context switch events are complete.
-			DurationSec context_switch_time = DurationSec::zero();
 			// The thread which the occurrence happened on, the name is resolved from the thread info in PrintToLog.
 			ThreadID thread_id;
-			// The entry which resolves the context switch statistic of the occurrence's range.
-			std::shared_ptr<ContextSwitchStatisEntry> context_switch_statis;
 		};
 
-		// One of the highest Exclude Time occurrences of an event name. It matches TopEventOccurrence but carries
-		// no context switch statistic.
+		// One of the highest Exclude Time occurrences of an event name. It matches TopEventOccurrence.
 		struct TopExcludeOccurrence
 		{
 			Potato::Misc::IndexSpan<DurationSec> time_range;
@@ -126,70 +142,63 @@ export namespace UEBabyPram::InsightFilter
 		};
 
 		// The statistic of one event name of one query, or of one merged element of one query. It is the value of the
-		// map of its query (see EventStatisticMap), so the name of the statistic is the key of the map. A map node
-		// never moves once it is inserted, so a pointer to the statistic stays valid while the map is alive. The
-		// recording tasks update a statistic under the statistics lock when they merge their local occurrence list.
+		// map of its query (see EventStatisticMap), and the value type of the local map of a recording task. A local
+		// entry carries no lock; the shared entry wraps it with the entry read-write lock (see LockedEventStatistic).
 		struct EventStatistic
 		{
-			// One bucket of the histogram of the duration of the single occurrence.
-			struct DurationDistributionBucket
+			// Incremental mean and sum of squared deviations, updated per occurrence and merged between statistic
+			// buffers without keeping the individual samples.
+			struct RunningStatistic
 			{
-				// The range of the durations of the bucket.
-				Potato::Misc::IndexSpan<DurationSec> duration_range;
-				// How many occurrences fell into the bucket.
 				std::size_t count = 0;
-				// The share of the bucket over the whole count of the occurrences, in percent.
-				double percent = 0.0;
-			};
+				double mean = 0.0;
+				double m2 = 0.0;
 
-			// The statistics of one count with which the event occurred inside one game frame.
-			struct FrameCountStatistic
-			{
-				// The count of the occurrences of the event inside one game frame.
-				std::size_t count = 0;
-				// How many game frames carry that count.
-				std::size_t frame_count = 0;
-				// The mean of the total time which the event took inside such a frame.
-				DurationSec mean_duration = DurationSec::zero();
-				// The mean of the total exclude time which the event took inside such a frame.
-				DurationSec mean_exclude_time = DurationSec::zero();
-				// The frame of that count in which the event took the most time, and that time.
-				Potato::Misc::IndexSpan<DurationSec> longest_frame_time_range;
-				DurationSec longest_frame_duration = DurationSec::zero();
-				// The frame of that count in which the event took the most exclude time, and that time.
-				Potato::Misc::IndexSpan<DurationSec> longest_exclude_time_frame_range;
-				DurationSec longest_frame_exclude_time = DurationSec::zero();
-			};
+				void Add(double value)
+				{
+					count += 1;
+					double const delta = value - mean;
+					mean += delta / static_cast<double>(count);
+					m2 += delta * (value - mean);
+				}
 
-			// The online statistics of one event inside one game frame, built while the occurrences are recorded.
-			struct FrameAccumulator
-			{
-				std::size_t count = 0;
-				DurationSec total_duration = DurationSec::zero();
-				DurationSec total_exclude_time = DurationSec::zero();
-				Potato::Misc::IndexSpan<DurationSec> frame_time_range;
+				void Merge(RunningStatistic const& other)
+				{
+					if (other.count == 0)
+					{
+						return;
+					}
+					if (count == 0)
+					{
+						*this = other;
+						return;
+					}
+
+					double const total_count = static_cast<double>(count + other.count);
+					double const delta = other.mean - mean;
+					mean += delta * static_cast<double>(other.count) / total_count;
+					m2 += other.m2 + delta * delta
+						* static_cast<double>(count) * static_cast<double>(other.count) / total_count;
+					count += other.count;
+				}
+
+				double StandardDeviation() const
+				{
+					return count == 0 ? 0.0 : std::sqrt(m2 / static_cast<double>(count));
+				}
 			};
 
 			EventStatistic(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-				: durations(resource), exclude_times(resource), frame_accumulators(resource), frame_count_statistics(resource), duration_distribution(resource), exclude_time_distribution(resource), top_occurrences(resource), top_exclude_occurrences(resource) {}
+				: top_occurrences(resource), top_exclude_occurrences(resource) {}
 
 			// The count of the occurrences of the event.
 			std::size_t count = 0;
-			// One duration per occurrence, they are what the median and the standard deviation are built from.
-			std::pmr::vector<DurationSec> durations;
-			// One exclude time per occurrence, they are what the median and the standard deviation are built from.
-			std::pmr::vector<DurationSec> exclude_times;
-			// The occurrences grouped by the game frame which carries their beginning, accumulated while they are
-			// recorded so the frame ranges do not have to be kept for the whole trace.
-			std::pmr::unordered_map<std::size_t, FrameAccumulator> frame_accumulators;
-			// The statistics which are merged by the count of the occurrences inside one game frame, the order is the
-			// ascending order of the count.
-			std::pmr::vector<FrameCountStatistic> frame_count_statistics;
-			// The histogram of the duration of the single occurrence, it is built in AllAnalyzeDone() when the count of
-			// the occurrences is greater than Config::top_count.
-			std::pmr::vector<DurationDistributionBucket> duration_distribution;
-			// The histogram of the exclude time of the single occurrence.
-			std::pmr::vector<DurationDistributionBucket> exclude_time_distribution;
+			// The running duration and exclude-time statistics.
+			RunningStatistic duration_statistics;
+			RunningStatistic exclude_time_statistics;
+			// The fixed-bucket counts of the duration and exclude-time histograms.
+			std::array<std::size_t, distribution_bucket_count> duration_distribution{};
+			std::array<std::size_t, distribution_bucket_count> exclude_time_distribution{};
 			// The total duration of the occurrences.
 			DurationSec total_duration = DurationSec::zero();
 			// The total duration of the occurrences without the time spent in the child events.
@@ -197,12 +206,9 @@ export namespace UEBabyPram::InsightFilter
 			// The highest single duration and exclude time of the event.
 			DurationSec max_duration = DurationSec::zero();
 			DurationSec max_exclude_time = DurationSec::zero();
-			// The median of the duration of the single occurrence, which is built in AllAnalyzeDone().
-			DurationSec median_duration = DurationSec::zero();
 			// The standard deviation of the duration of the single occurrence, which is built in AllAnalyzeDone().
 			DurationSec duration_standard_deviation = DurationSec::zero();
-			// The median and the standard deviation of the exclude time of the single occurrence.
-			DurationSec median_exclude_time = DurationSec::zero();
+			// The standard deviation of the exclude time of the single occurrence.
 			DurationSec exclude_time_standard_deviation = DurationSec::zero();
 			// The top N (Config::top_count) longest occurrences. The occurrences are buffered: the buffer is only sorted
 			// when it carries more than top_count plus the slack, and it is cut to top_count in AllAnalyzeDone().
@@ -215,9 +221,34 @@ export namespace UEBabyPram::InsightFilter
 			DurationSec min_top_exclude_occurrence_exclude_time = DurationSec::zero();
 		};
 
+		// One globally shared statistic entry: the statistic data and the read-write lock which guards the entry when
+		// recording tasks merge into it.
+		struct LockedEventStatistic
+		{
+			explicit LockedEventStatistic(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: statistic(resource) {}
+			explicit LockedEventStatistic(EventStatistic&& value)
+				: statistic(std::move(value)) {}
+			LockedEventStatistic(LockedEventStatistic const&) = delete;
+			LockedEventStatistic& operator=(LockedEventStatistic const&) = delete;
+			LockedEventStatistic(LockedEventStatistic&& other) noexcept
+				: statistic(std::move(other.statistic)) {}
+			LockedEventStatistic& operator=(LockedEventStatistic&& other) noexcept
+			{
+				if (this != &other)
+				{
+					statistic = std::move(other.statistic);
+				}
+				return *this;
+			}
+
+			EventStatistic statistic;
+			std::shared_mutex mutex;
+		};
+
 		// One memory block of the shared statistics. A block holds a fixed number of statistic entries, so the address
 		// of an entry stays stable after the block is full and a new block is added.
-		static constexpr std::size_t statistic_block_capacity = 512;
+		static constexpr std::size_t statistic_block_capacity = 2048;
 
 		struct StatisticBlock
 		{
@@ -227,7 +258,7 @@ export namespace UEBabyPram::InsightFilter
 				entries.reserve(statistic_block_capacity);
 			}
 
-			std::pmr::vector<EventStatistic> entries;
+			std::pmr::vector<LockedEventStatistic> entries;
 		};
 
 		// The shared statistics of one query: an EventID to flat index map and a list of blocks which hold the
@@ -247,17 +278,17 @@ export namespace UEBabyPram::InsightFilter
 			std::vector<std::unique_ptr<StatisticBlock>> blocks;
 			std::pmr::memory_resource* resource = nullptr;
 
-			EventStatistic& At(Index index)
+			LockedEventStatistic& At(Index index)
 			{
 				return blocks[index / statistic_block_capacity]->entries[index % statistic_block_capacity];
 			}
 
-			EventStatistic const& At(Index index) const
+			LockedEventStatistic const& At(Index index) const
 			{
 				return blocks[index / statistic_block_capacity]->entries[index % statistic_block_capacity];
 			}
 
-			EventStatistic* Find(EventID id)
+			LockedEventStatistic* Find(EventID id)
 			{
 				auto found = indices.find(id);
 				return found == indices.end()
@@ -265,7 +296,7 @@ export namespace UEBabyPram::InsightFilter
 					: &At(found->second);
 			}
 
-			EventStatistic* FindOrCreate(EventID id)
+			LockedEventStatistic* FindOrCreate(EventID id)
 			{
 				auto found = indices.find(id);
 				if (found != indices.end())
@@ -276,12 +307,12 @@ export namespace UEBabyPram::InsightFilter
 				return &InsertNew(id);
 			}
 
-			EventStatistic* Insert(EventID id, EventStatistic&& statistic)
+			LockedEventStatistic* Insert(EventID id, EventStatistic&& statistic)
 			{
 				auto found = indices.find(id);
 				if (found != indices.end())
 				{
-					At(found->second) = std::move(statistic);
+					At(found->second).statistic = std::move(statistic);
 					return &At(found->second);
 				}
 
@@ -298,7 +329,7 @@ export namespace UEBabyPram::InsightFilter
 
 		protected:
 
-			EventStatistic& InsertNew(EventID id)
+			LockedEventStatistic& InsertNew(EventID id)
 			{
 				if (blocks.empty() || blocks.back()->entries.size() >= statistic_block_capacity)
 				{
@@ -315,20 +346,6 @@ export namespace UEBabyPram::InsightFilter
 		// The statistics of one query, keyed by the name of the event, or by the single name of a merged element (see
 		// merged_event_names), so the ids which carry the same name share one statistic while the trees are analyzed.
 		using EventStatisticMap = std::unordered_map<std::u8string_view, EventStatistic>;
-
-		// One occurrence which waits for the frame which carries its beginning. The query is retried by the recording
-		// tasks while a frame is pending and settled from the final query after Flush. The version is the version of
-		// the frame query area which the occurrence has already seen. Only the time point and the duration are kept,
-		// the range of the occurrence is not needed once its beginning is selected for the frame lookup.
-		struct PendingFrameQuery
-		{
-			DurationSec occurrence_time = DurationSec::zero();
-			DurationSec duration = DurationSec::zero();
-			DurationSec exclude_time = DurationSec::zero();
-			std::size_t query_index = 0;
-			EventID event_id;
-			std::size_t thread_version = 0;
-		};
 
 		// One occurrence of the stack tree which the query system matched: the event and the query. The exclude time is
 		// read from the tree while the tree is being matched, so the recording of the occurrences does not need the
@@ -347,28 +364,33 @@ export namespace UEBabyPram::InsightFilter
 		struct OccurrenceStorage
 		{
 			ThreadID thread_id;
-			ThreadSystemID system_thread_id;
 			// The whole time range of the tree.
 			Potato::Misc::IndexSpan<DurationSec> time_range;
 			std::vector<Occurrence> occurrences;
 		};
 
-		// How many local statistic entries a recording task carries before it tries to take the statistics lock.
+		// How many local statistic entries a recording task carries before it tries to take the directory lock.
 		static constexpr std::size_t local_statistic_merge_threshold = 512;
 		// How many occurrences the matching task keeps in its local buffer before it hands them to the recording
 		// task, takes a new buffer from the reuse cache and continues the walk.
 		static constexpr std::size_t occurrence_stream_threshold = 10000;
-		// How many pending storages one task of the consumer stage allows: the producer waits while the queue is over
-		// this multiplier times the count of the consumer tasks.
-		static constexpr std::size_t pending_queue_multiplier = 6;
+		// How many pending trees one matching task allows: the parse thread waits while the event queue is over this
+		// multiplier times the count of the matching tasks.
+		static constexpr std::size_t pending_event_queue_multiplier = 10;
+		// How many pending storages one recording task allows: the matching task waits while the occurrence queue is
+		// over this multiplier times the count of the worker threads.
+		static constexpr std::size_t pending_occurrence_queue_multiplier = 10;
 
 		// The local statistics of one recording task: the occurrences which the task took from the queue are
 		// accumulated here first, and the map is merged into the shared statistics after it carries more than
 		// local_statistic_merge_threshold entries.
 		struct RecordingTaskState
 		{
-			std::vector<std::unordered_map<EventID, std::size_t>> indices;
-			std::vector<EventStatistic> statistics;
+			// One local statistic map per query, keyed by EventID. Local entries carry no lock.
+			std::vector<std::unordered_map<EventID, EventStatistic>> statistics;
+			std::size_t local_entry_count = 0;
+			// The existing entries which wait for their per-entry merge lock after the directory lock is released.
+			std::vector<std::pair<LockedEventStatistic*, EventStatistic*>> merge_pairs;
 		};
 
 		EventStatisticParser(Config config = {});
@@ -377,10 +399,8 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
-		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		// Only the threads which a query counts are analyzed, and the game thread as well in the detailed mode,
-		// because the frames which the occurrences are grouped by are its stack trees.
+		// Only the threads which a query counts are analyzed.
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
 		virtual void AllAnalyzeDone() override;
@@ -426,7 +446,7 @@ export namespace UEBabyPram::InsightFilter
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// The statistics of every query, indexed by the query index.
-		std::span<EventStatisticMap const> GetEventStatistics() const { return event_statistics; }
+		std::deque<EventStatisticMap> const& GetEventStatistics() const { return event_statistics; }
 
 		// The query system which is built from Config::queries.
 		EventQueryMapping const& GetQueryMapping() const { return query_mapping; }
@@ -447,8 +467,9 @@ export namespace UEBabyPram::InsightFilter
 			std::vector<Occurrence>& matched_occurrences,
 			Potato::TMP::FunctionRef<void()> flush_matched
 		);
-		// Accumulate the occurrences of one matched stack tree into the local statistics of a recording task.
-		void RecordOccurrencesLocal(std::size_t task_index, OccurrenceStorage& storage);
+		// Accumulate the occurrences of one matched stack tree into the local statistics of a recording task. True is
+		// returned when at least one new local EventID entry was inserted.
+		bool RecordOccurrencesLocal(std::size_t task_index, OccurrenceStorage& storage);
 
 		// Match one stored tree: the matches are collapsed, the exclude time of every occurrence is read from the tree,
 		// and the occurrences are put into the storage of the recording stage, which is what lets the events of the
@@ -462,27 +483,25 @@ export namespace UEBabyPram::InsightFilter
 		// Take a recycled occurrence storage from the reuse queue, preferring the one whose occurrences vector
 		// carries the largest capacity, so the matching walk keeps a larger cache to continue counting into.
 		OccurrenceStorage TakeReusedOccurrenceStorage();
-		// Push an occurrence storage to the recording queue. L0 and L1 wait with a one millisecond sleep while the
-		// queue carries more than 6 * worker_thread_count storages; L2 uses the lighter CPU pause loop.
-		void PushOccurrenceStorage(OccurrenceStorage&& storage, TaskLevel level);
+		// Push an occurrence storage to the recording queue. While the queue carries more than
+		// 6 * worker_thread_count storages the matching task yields its worker directly.
+		void PushOccurrenceStorage(OccurrenceStorage&& storage);
 
-		// Find or create the statistic of one event id in the shared statistics of its query, the caller holds the
-		// statistics lock.
-		EventStatistic* GetEventStatisticLocked(std::size_t query_index, EventID id);
 		// Combine two statistics of the same name, which the deferred name resolution may produce when the name is carried by
 		// several ids: the counts, the totals and the samples of the two are added, and the top N of the pair is kept.
+		// The caller holds the entry lock of the target when another task can merge the same entry concurrently.
 		void MergeEventStatistic(EventStatistic& target, EventStatistic& source);
 
-		// Merge the local list of one recording task into the shared statistics when the statistics lock is taken,
-		// and give the empty occurrence storages back to the reuse queue. A non-blocking merge returns false when
-		// another task holds the statistics lock, so the caller keeps accumulating.
+		// Merge the local list of one recording task into the shared statistics. The directory list is guarded by
+		// the directory lock and every shared statistic entry is guarded by its own read-write lock. A non-blocking
+		// merge returns false when the directory lock is busy, so the caller keeps accumulating.
 		bool MergeRecordingTask(std::size_t task_index, bool blocking);
 		// Resolve the event ids of the shared statistics into the name-keyed statistics which the report reads. The
 		// names are complete at the end of the analysis, so this is done after all tasks stopped.
 		void ResolveEventStatistics();
 
-		// Build the values of one statistic which are built from its whole count: the top N, the median, the standard
-		// deviation, the histogram and the statistics of the game frames. The statistics do not share anything, so
+		// Build the values of one statistic which are built from its whole count: the top N and the standard
+		// deviation. The statistics do not share anything, so
 		// they are built by several tasks when the analysis is archived (see ArchiveStatistics).
 		void BuildStatistic(EventStatistic& statistic);
 		// Whether one event statistic comes before another one in the configured sort mode.
@@ -496,36 +515,14 @@ export namespace UEBabyPram::InsightFilter
 		// wait for the tasks which were taken.
 		void ArchiveStatistics();
 
-		// Record one occurrence of the statistic: the count, the total duration, the total exclude time, the sample
-		// which the median and the standard deviation are built from, and the buffered top N.
+		// Record one occurrence of the statistic: the count, the totals, the running statistics and histograms, and
+		// the buffered top N.
 		void RecordEventOccurrence(
-			std::size_t query_index,
 			ThreadID thread_id,
-			ThreadSystemID system_thread_id,
 			ThreadCPUEventView::EventView event_view,
 			DurationSec exclude_time,
 			EventStatistic& statistic
 		);
-		// Update the frame statistics of one occurrence which is being recorded. When the frame is not complete
-		// yet the occurrence waits in the pending list for the frame query signal.
-		void RecordFrameOccurrence(
-			std::size_t query_index,
-			EventID event_id,
-			EventStatistic& statistic,
-			Potato::Misc::IndexSpan<DurationSec> time_range,
-			DurationSec exclude_time
-		);
-		// Resolve the pending frame queries against the retained frame query area.
-		void ProcessPendingFrameQueries(bool final);
-		// Build the statistics which are merged by the count of the occurrences inside one game frame, and find the
-		// frame in which the event took the most time.
-		void BuildFrameStatistic(EventStatistic& statistic);
-		// Build the histogram of the duration of the single occurrence when the count of the occurrences is greater
-		// than top_count.
-		void BuildDurationDistribution(EventStatistic& statistic);
-		// Build the histogram of the exclude time of the single occurrence when the count of the occurrences is
-		// greater than top_count.
-		void BuildExcludeTimeDistribution(EventStatistic& statistic);
 		// Print the timing of one event: event_name is the key of the statistic in the map of its query, and is_merged
 		// tells whether it merges every event of its element.
 		void PrintEventStatistic(Potato::Log::LogPrinter& printer, EventStatistic const& statistic, std::u8string_view event_name, bool is_merged) const;
@@ -542,29 +539,23 @@ export namespace UEBabyPram::InsightFilter
 
 		// The analysis is split into tasks which run beside the thread which parses the trace (see OnCPUStackTree and
 		// the two async functions below), so the memory which those tasks allocate is taken from a pool of its own
-		// whose upstream is the parse pool: a statistic, its samples and the queries of the context switch events
-		// are created and used by both of the threads.
+		// whose upstream is the parse pool: the statistics and their histograms are created and used by both of the
+		// threads.
 		std::pmr::synchronized_pool_resource shared_resource;
 
-		// The streamed context switch events of every thread, the pending top occurrence ranges read the recent
-		// blocks and accumulate their range statistic while the trace is parsed.
-		ContextSwitchEventList context_switch_event_list;
-		// The ranges which still wait for the context switch blocks of their thread.
-		ContextSwitchStatisList context_switch_statis_list;
-		// The recorder of the game frames, the frames are grouped into the game frame statistics of the occurrences.
-		// They are only collected when Config::detailed is set, because those statistics are their only reader.
-		GameFrameRecoder game_frame_recoder;
 		// The events manager dedups the discovered events and keeps their names.
 		EventSpecManager events_manager;
 		// The query system which is built from Config::queries, the ids of the events are resolved into it when they
 		// are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
-		// The shared statistics manager of every query, and the mutex which guards them. The recording tasks merge their
-		// local statistics into these managers under the lock, and the names are resolved into event_statistics when
-		// the analysis is done, which is the map which the report reads.
+		// The shared statistics manager of every query. The directory lock guards the list of entries of all managers;
+		// every entry carries its own read-write lock, so only the lookup and the insertion serialize on the directory
+		// lock while the recording tasks merge different entries concurrently.
 		std::vector<StatisticManager> id_event_statistics;
-		std::mutex statistics_mutex;
-		std::vector<EventStatisticMap> event_statistics;
+		std::mutex statistics_directory_mutex;
+		// A deque keeps the query maps in place when the list grows, so the non-copyable statistic entries (each
+		// carries its own lock) do not require the maps to be copied on a vector reallocation.
+		std::deque<EventStatisticMap> event_statistics;
 		// The count of the distinct event names of every query before the report limit is applied, so the report
 		// can tell how many events the query counted even when only the top max_output_count of them are kept.
 		std::vector<std::size_t> event_statistic_counts;
@@ -628,11 +619,6 @@ export namespace UEBabyPram::InsightFilter
 		// The local occurrence list of every recording task, indexed by the task slot.
 		std::array<RecordingTaskState, max_stage_task_count> recording_task_states;
 
-		// The pending frame queries are retried when a game frame block completes.
-		std::vector<PendingFrameQuery> pending_frame_queries;
-		std::atomic_bool has_pending_frame_queries{ false };
-		std::atomic_bool has_new_frame_query_blocks{ false };
-
 		// The names of the events are written by the parse thread while the tasks read them, so they are guarded by
 		// this lock. The query system guards itself (see EventQueryMapping), so it needs no lock here.
 		mutable std::shared_mutex event_name_mutex;
@@ -645,14 +631,10 @@ export namespace UEBabyPram::InsightFilter
 		// The count of the buffered occurrences which triggers a sort and a trim: top_count plus the slack, which is
 		// half of top_count capped at 200, so the sort is paid once per slack occurrences instead of once per one.
 		std::size_t top_occurrence_buffer_limit = 5;
-		// The count of the buckets of the histogram of the duration of the single occurrence.
-		std::size_t duration_bucket_count = 5;
 		// How many events of a query the report prints, see Config::max_output_count.
 		std::size_t max_output_count = 10000;
 		// The order of the events of a query in the report and the CSV file, see Config::sort_mode.
 		SortMode sort_mode = SortMode::MaxDuration;
-		// Whether the detailed statistics are collected, see Config::detailed.
-		bool detailed = false;
 		// The path of the CSV file which the statistics are written into instead of the text report, it is
 		// described by Config::csv_path.
 		std::optional<std::filesystem::path> csv_path;

@@ -1,3 +1,5 @@
+module;
+
 module UEBabyPramInsightParserEventSpecManager;
 
 import UEBabyPramInsightParserCommon;
@@ -6,36 +8,62 @@ import Potato;
 
 namespace UEBabyPram::InsightParser
 {
-	SubEventSpecManager::SubEventSpecManager(Config config)
+	EventSpecManager::EventSpecManager(Config config)
 		: need_file(config.need_file)
-		, sequential_spec_blocks(config.resource)
-		, random_spec_blocks(config.resource)
+		, front_spec_blocks(config.resource)
+		, back_spec_blocks(config.resource)
+		, middle_spec_blocks(config.resource)
 		, string_blocks(config.resource)
 		, resource(config.resource)
 	{
 	}
 
-	SubEventSpecManager::~SubEventSpecManager()
+	EventSpecManager::EventSpecManager(EventSpecManager&& other)
+		: need_file(other.need_file)
+		, front_spec_blocks(other.resource)
+		, back_spec_blocks(other.resource)
+		, middle_spec_blocks(other.resource)
+		, string_blocks(other.resource)
+		, resource(other.resource)
 	{
-		// The blocks are owned by the manager, the storage of a block is freed to the resource which it was
-		// allocated from.
+		std::unique_lock lock(other.spec_mutex);
+
+		front_spec_blocks = std::move(other.front_spec_blocks);
+		front_begin_block = other.front_begin_block;
+		back_spec_blocks = std::move(other.back_spec_blocks);
+		back_begin_block = other.back_begin_block;
+		middle_spec_blocks = std::move(other.middle_spec_blocks);
+		string_blocks = std::move(other.string_blocks);
+		current_block = other.current_block;
+		current_block_count = other.current_block_count;
+		other.current_block = nullptr;
+		other.current_block_count = 0;
+	}
+
+	EventSpecManager::~EventSpecManager()
+	{
+		// Every block is owned by the manager, the storage of a block is freed to the resource which it was
+		// allocated from. Every spec block lives in exactly one of the front array, the back array and the
+		// middle map.
+		for (auto block : front_spec_blocks)
+		{
+			resource->deallocate(block, sizeof(SpecBlock), alignof(SpecBlock));
+		}
+		for (auto& item : middle_spec_blocks)
+		{
+			resource->deallocate(item.second, sizeof(SpecBlock), alignof(SpecBlock));
+		}
+		for (auto block : back_spec_blocks)
+		{
+			resource->deallocate(block, sizeof(SpecBlock), alignof(SpecBlock));
+		}
 		for (auto block : string_blocks)
 		{
 			resource->deallocate(block, sizeof(StringBlock), alignof(StringBlock));
 		}
-
-		for (auto block : sequential_spec_blocks)
-		{
-			resource->deallocate(block, sizeof(SpecBlock), alignof(SpecBlock));
-		}
-
-		for (auto& block : random_spec_blocks)
-		{
-			resource->deallocate(block.block, sizeof(SpecBlock), alignof(SpecBlock));
-		}
 	}
 
-	auto SubEventSpecManager::StoreString(std::u8string_view string) -> std::u8string_view
+	auto EventSpecManager::StoreString(std::u8string_view string) -> std::u8string_view
 	{
 		if (string.empty())
 		{
@@ -46,7 +74,7 @@ namespace UEBabyPram::InsightParser
 		return WriteString(string);
 	}
 
-	auto SubEventSpecManager::StoreString(std::wstring_view string) -> std::u8string_view
+	auto EventSpecManager::StoreString(std::wstring_view string) -> std::u8string_view
 	{
 		if (string.empty())
 		{
@@ -66,7 +94,7 @@ namespace UEBabyPram::InsightParser
 		return StoreString(std::u8string_view{ encoded_buffer.data(), info.target_space });
 	}
 
-	auto SubEventSpecManager::WriteString(std::u8string_view string) -> std::u8string_view
+	auto EventSpecManager::WriteString(std::u8string_view string) -> std::u8string_view
 	{
 		// The characters are written after the characters which are already written into the block which is being
 		// written, when the room of the block is enough for them.
@@ -97,78 +125,123 @@ namespace UEBabyPram::InsightParser
 		return std::u8string_view{ block->characters.data(), size };
 	}
 
-	auto SubEventSpecManager::FindSpecBlock(std::size_t index) -> SpecBlock*
+	auto EventSpecManager::FindSpecBlock(std::size_t block_index) const -> SpecBlock const*
 	{
-		return const_cast<SpecBlock*>(std::as_const(*this).FindSpecBlock(index));
-	}
-
-	auto SubEventSpecManager::FindSpecBlock(std::size_t index) const -> SpecBlock const*
-	{
-		// The blocks of the sequential queue begin at 0 and they are next to each other, so the block of the index
-		// is the index divided by the capacity of a block.
-		auto block_index = index / spec_block_capacity;
-		if (block_index < sequential_spec_blocks.size())
+		// The front and the back sequences are ordered from their begin block index, so the block index is
+		// found by its offset in the sequence.
+		if (!front_spec_blocks.empty() && block_index >= front_begin_block)
 		{
-			return sequential_spec_blocks[block_index];
-		}
-
-		// The blocks of the random queue are not next to each other, every one of them carries the index which it
-		// begins at, so the block of the index is found by searching the beginning of the blocks.
-		for (auto& random_block : random_spec_blocks)
-		{
-			if (random_block.begin_index <= index && index < random_block.begin_index + spec_block_capacity)
+			std::size_t const offset = block_index - front_begin_block;
+			if (offset < front_spec_blocks.size())
 			{
-				return random_block.block;
+				return front_spec_blocks[offset];
 			}
 		}
 
-		return nullptr;
+		if (!back_spec_blocks.empty() && block_index >= back_begin_block)
+		{
+			std::size_t const offset = block_index - back_begin_block;
+			if (offset < back_spec_blocks.size())
+			{
+				return back_spec_blocks[offset];
+			}
+		}
+
+		auto found = middle_spec_blocks.find(block_index);
+		return found == middle_spec_blocks.end() ? nullptr : found->second;
 	}
 
-	auto SubEventSpecManager::CreateSpecBlock(std::size_t index) -> SpecBlock*
+	auto EventSpecManager::FindSpecBlock(std::size_t block_index) -> SpecBlock*
 	{
-		// The block is aligned to its capacity, so the index of the block inside it is the remainder of the index,
-		// and the block of the index is found by the index divided by the capacity.
-		auto begin_index = (index / spec_block_capacity) * spec_block_capacity;
+		return const_cast<SpecBlock*>(std::as_const(*this).FindSpecBlock(block_index));
+	}
 
+	auto EventSpecManager::CreateSpecBlock(std::size_t block_index) -> SpecBlock*
+	{
 		auto block = static_cast<SpecBlock*>(resource->allocate(sizeof(SpecBlock), alignof(SpecBlock)));
-		// Every spec of the block is initialized by the default value of EventSpecView, so a spec which is not
-		// stored yet carries no id, and the id of the spec tells whether it is assigned.
 		std::construct_at(block);
 
-		// The block is moved into the sequential queue when it is next to the last block of it, and it is kept in
-		// the random queue otherwise, which finds the block of an index by the index which it begins at.
-		if (begin_index == sequential_spec_blocks.size() * spec_block_capacity)
-		{
-			sequential_spec_blocks.push_back(block);
+		// Collect every stored block together with the new one, ordered by the block index. The front array holds
+		// the first contiguous sequence, the back array holds the last contiguous sequence, and the blocks between
+		// the two sequences are kept in the map, which is the middle part of the storage.
+		std::pmr::vector<std::pair<std::size_t, SpecBlock*>> all_blocks(resource);
+		all_blocks.reserve(
+			front_spec_blocks.size() + back_spec_blocks.size() + middle_spec_blocks.size() + 1
+		);
 
-			// The new block may make the blocks of the random queue next to the sequential queue, so the random
-			// queue is scanned again after a block is moved into the sequential queue, until none of its blocks
-			// fits any more.
-			bool moved = true;
-			while (moved)
+		for (std::size_t index = 0; index < front_spec_blocks.size(); ++index)
+		{
+			all_blocks.emplace_back(front_begin_block + index, front_spec_blocks[index]);
+		}
+		for (std::size_t index = 0; index < back_spec_blocks.size(); ++index)
+		{
+			all_blocks.emplace_back(back_begin_block + index, back_spec_blocks[index]);
+		}
+		for (auto& item : middle_spec_blocks)
+		{
+			all_blocks.emplace_back(item.first, item.second);
+		}
+		all_blocks.emplace_back(block_index, block);
+
+		std::sort(
+			all_blocks.begin(),
+			all_blocks.end(),
+			[](auto const& left, auto const& right) {
+				return left.first < right.first;
+			}
+		);
+
+		front_spec_blocks.clear();
+		back_spec_blocks.clear();
+		middle_spec_blocks.clear();
+
+		std::size_t const first_block_index = all_blocks.front().first;
+		std::size_t front_count = 1;
+		while (
+			front_count < all_blocks.size()
+			&& all_blocks[front_count].first == first_block_index + front_count
+			)
+		{
+			++front_count;
+		}
+
+		front_begin_block = first_block_index;
+		front_spec_blocks.reserve(front_count);
+		for (std::size_t index = 0; index < front_count; ++index)
+		{
+			front_spec_blocks.push_back(all_blocks[index].second);
+		}
+
+		// When only one contiguous sequence exists, every block is in the front array and the back array and the
+		// map are empty.
+		if (front_count < all_blocks.size())
+		{
+			std::size_t back_begin_index = all_blocks.size() - 1;
+			while (
+				back_begin_index > front_count
+				&& all_blocks[back_begin_index - 1].first + 1 == all_blocks[back_begin_index].first
+				)
 			{
-				moved = false;
-				for (auto ite = random_spec_blocks.begin(); ite != random_spec_blocks.end(); ++ite)
-				{
-					if (ite->begin_index == sequential_spec_blocks.size() * spec_block_capacity)
-					{
-						sequential_spec_blocks.push_back(ite->block);
-						random_spec_blocks.erase(ite);
-						moved = true;
-						break;
-					}
-				}
+				--back_begin_index;
+			}
+
+			back_begin_block = all_blocks[back_begin_index].first;
+			back_spec_blocks.reserve(all_blocks.size() - back_begin_index);
+			for (std::size_t index = back_begin_index; index < all_blocks.size(); ++index)
+			{
+				back_spec_blocks.push_back(all_blocks[index].second);
+			}
+
+			for (std::size_t index = front_count; index < back_begin_index; ++index)
+			{
+				middle_spec_blocks.emplace(all_blocks[index].first, all_blocks[index].second);
 			}
 		}
-		else {
-			random_spec_blocks.push_back(RandomSpecBlock{ block, begin_index });
-		}
 
-		return block;
+		return FindSpecBlock(block_index);
 	}
 
-	bool SubEventSpecManager::AllocateEventSpec(EventID id, EventSpecView*& spec)
+	bool EventSpecManager::AllocateEventSpec(EventID id, EventSpecView*& spec)
 	{
 		spec = nullptr;
 
@@ -177,15 +250,18 @@ namespace UEBabyPram::InsightParser
 			return false;
 		}
 
-		// The block of the id is created when it does not exist yet, and the spec of the id is the slot of it
-		// inside the block, the block of an index always begins at its aligned index.
-		auto block = FindSpecBlock(id.id);
+		std::size_t const block_index = static_cast<std::size_t>(id.id) / spec_block_capacity;
+		SpecBlock* block = FindSpecBlock(block_index);
 		if (block == nullptr)
 		{
-			block = CreateSpecBlock(id.id);
+			block = CreateSpecBlock(block_index);
+			if (block == nullptr)
+			{
+				return false;
+			}
 		}
 
-		auto& ref = block->specs[id.id % spec_block_capacity];
+		auto& ref = block->specs[static_cast<std::size_t>(id.id) % spec_block_capacity];
 		if (ref.id)
 		{
 			// The id is already stored, so the strings which are stored with it are kept.
@@ -197,8 +273,10 @@ namespace UEBabyPram::InsightParser
 		return true;
 	}
 
-	bool SubEventSpecManager::AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line)
+	bool EventSpecManager::AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line)
 	{
+		std::unique_lock lock(spec_mutex);
+
 		// The strings of the spec are only stored when the id is added for the first time.
 		EventSpecView* ref = nullptr;
 		if (!AllocateEventSpec(id, ref))
@@ -207,9 +285,10 @@ namespace UEBabyPram::InsightParser
 		}
 
 		// The name and the file of the spec are written into the blocks of the strings as they are, the wide
-		// characters are encoded into UTF-8 while they are written.
+		// characters are encoded into UTF-8 while they are written. The events of the CPU scope logger have no
+		// source location, so their file and line are not stored.
 		ref->name_view = StoreString(event_name);
-		if (need_file)
+		if (need_file && id.id <= std::numeric_limits<std::uint32_t>::max() / 2)
 		{
 			ref->line = line;
 			ref->file_view = StoreString(file);
@@ -217,8 +296,10 @@ namespace UEBabyPram::InsightParser
 		return true;
 	}
 
-	bool SubEventSpecManager::AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line)
+	bool EventSpecManager::AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line)
 	{
+		std::unique_lock lock(spec_mutex);
+
 		// The strings of the spec are only stored when the id is added for the first time.
 		EventSpecView* ref = nullptr;
 		if (!AllocateEventSpec(id, ref))
@@ -226,7 +307,7 @@ namespace UEBabyPram::InsightParser
 			return false;
 		}
 
-		if (need_file)
+		if (need_file && id.id <= std::numeric_limits<std::uint32_t>::max() / 2)
 		{
 			ref->line = line;
 		}
@@ -234,23 +315,25 @@ namespace UEBabyPram::InsightParser
 		// The name of the event of the CPU scope logger is already UTF-8, so it is written into the blocks of the
 		// strings without any conversion.
 		ref->name_view = StoreString(event_name);
-		if (need_file)
+		if (need_file && id.id <= std::numeric_limits<std::uint32_t>::max() / 2)
 		{
 			ref->file_view = StoreString(file);
 		}
 		return true;
 	}
 
-	auto SubEventSpecManager::GetEventSpec(EventID id) const ->EventSpecView
+	auto EventSpecManager::GetEventSpec(EventID id) const -> EventSpecView
 	{
+		std::shared_lock lock(spec_mutex);
+
 		if (id)
 		{
 			// The spec of the id is the slot of it inside the block, and a spec which is not assigned carries no
 			// id, so the empty spec of an event which is not stored is not returned.
-			auto block = FindSpecBlock(id.id);
-			if (block != nullptr)
+			std::size_t const block_index = static_cast<std::size_t>(id.id) / spec_block_capacity;
+			if (auto block = FindSpecBlock(block_index); block != nullptr)
 			{
-				auto const& ref = block->specs[id.id % spec_block_capacity];
+				auto const& ref = block->specs[static_cast<std::size_t>(id.id) % spec_block_capacity];
 				if (ref.id)
 				{
 					return ref;
@@ -258,43 +341,5 @@ namespace UEBabyPram::InsightParser
 			}
 		}
 		return {};
-	}
-
-	auto EventSpecManager::GetEventSpec(EventID id) const ->EventSpecView
-	{
-		if (id)
-		{
-			if (id.id > std::numeric_limits<std::uint32_t>::max() / 2)
-			{
-				auto real_uint32 = ~static_cast<std::uint32_t>(id.id);
-				return metadata_events.GetEventSpec({ real_uint32 });
-			}
-			else {
-				return events.GetEventSpec(id);
-			}
-		}
-		return {};
-	}
-
-	bool EventSpecManager::AddEvent(EventID id, std::wstring_view event_name, std::wstring_view file, std::size_t line)
-	{
-		if (id.id > std::numeric_limits<std::uint32_t>::max() / 2)
-		{
-			auto real_uint32 = ~static_cast<std::uint32_t>(id.id);
-			return metadata_events.AddEvent({ real_uint32 }, event_name, {}, 0);
-		}
-
-		return events.AddEvent(id, event_name, file, line);
-	}
-
-	bool EventSpecManager::AddEvent(EventID id, std::u8string_view event_name, std::u8string_view file, std::size_t line)
-	{
-		if (id.id > std::numeric_limits<std::uint32_t>::max() / 2)
-		{
-			auto real_uint32 = ~static_cast<std::uint32_t>(id.id);
-			return metadata_events.AddEvent({ real_uint32 }, event_name, {}, 0);
-		}
-
-		return events.AddEvent(id, event_name, file, line);
 	}
 }

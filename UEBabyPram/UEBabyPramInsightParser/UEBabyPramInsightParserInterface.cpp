@@ -8,7 +8,9 @@
 #include "TraceServices/Model/Threads.h"
 #include "TraceServices/Model/TimingProfiler.h"
 #include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
 #include "CborReader.h"
+#include "CborWriter.h"
 
 #include "UEBabyPramInsightParserAnalysisInterface.h"
 #include "UEBabyPramInsightParserCPUAnalysis.h"
@@ -120,6 +122,20 @@ namespace UEBabyPram::InsightParser
 		return false;
 	}
 
+	using MetaDataForeachFunction = bool (*)(
+		void* Object,
+		uint32 const* Stack,
+		uint32 StackLen,
+		MetaDataValueType KeyType,
+		void const* KeyPtr,
+		uint32 KeyElementLen,
+		uint32 KeyArrayLen,
+		MetaDataValueType Type,
+		void const* DataPtr,
+		uint32 ElementLen,
+		uint32 ArrayLen
+	);
+
 	template<class ValueType>
 	struct MetaDataValueTypeMapping;
 
@@ -146,19 +162,293 @@ namespace UEBabyPram::InsightParser
 		UE::Trace::IAnalyzer::FEventData const& EventData,
 		UE::Trace::IAnalyzer::FEventFieldInfo const& Info,
 		uint32 Index,
-		bool (*ForeachFunc) (void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType type, void const* DataPtr, uint32 ArrayLen),
+		MetaDataForeachFunction ForeachFunc,
 		void* ForeachObject
 	)
 	{
 		FAnsiStringView Name = Info.GetName();
+		uint32 const Stack = Index;
 		if (Info.IsArray())
 		{
 			auto Reader = EventData.GetArray<ValueType>(Info.GetName());
-			return (*ForeachFunc)(ForeachObject, Index, Name.GetData(), Name.Len(), MetaDataValueTypeMapping<ValueType>::Value, Reader.GetData(), Reader.Num());
+			return (*ForeachFunc)(
+				ForeachObject,
+				&Stack,
+				1,
+				MetaDataValueType::ByteString,
+				Name.GetData(),
+				1,
+				static_cast<uint32>(Name.Len()),
+				MetaDataValueTypeMapping<ValueType>::Value,
+				Reader.GetData(),
+				static_cast<uint32>(sizeof(ValueType)),
+				Reader.Num()
+			);
 		}
 		else {
 			auto Value = EventData.GetValue<ValueType>(Info.GetName());
-			return (*ForeachFunc)(ForeachObject, Index, Name.GetData(), Name.Len(), MetaDataValueTypeMapping<ValueType>::Value, &Value, 1);
+			return (*ForeachFunc)(
+				ForeachObject,
+				&Stack,
+				1,
+				MetaDataValueType::ByteString,
+				Name.GetData(),
+				1,
+				static_cast<uint32>(Name.Len()),
+				MetaDataValueTypeMapping<ValueType>::Value,
+				&Value,
+				static_cast<uint32>(sizeof(ValueType)),
+				1
+			);
+		}
+	}
+
+	enum class CborWalkResult : uint8
+	{
+		Continue,
+		Stop,
+		Error
+	};
+
+	struct CborMetaDataValue
+	{
+		MetaDataValueType type = MetaDataValueType::None;
+		void const* data_ptr = nullptr;
+		uint32 element_len = 0;
+		uint32 array_len = 0;
+		int64 int_value = 0;
+		uint64 uint_value = 0;
+		double double_value = 0.0;
+		bool bool_value = false;
+		FString wide_string;
+	};
+
+	void DecodeCborMetaDataValue(FCborContext const& Context, CborMetaDataValue& Value)
+	{
+		Value = CborMetaDataValue{};
+		switch (Context.MajorType())
+		{
+		case ECborCode::Int:
+			Value.int_value = Context.AsInt();
+			Value.type = MetaDataValueType::Int64;
+			Value.data_ptr = &Value.int_value;
+			Value.element_len = static_cast<uint32>(sizeof(Value.int_value));
+			Value.array_len = 1;
+			break;
+		case ECborCode::Uint:
+			Value.uint_value = Context.AsUInt();
+			Value.type = MetaDataValueType::UInt64;
+			Value.data_ptr = &Value.uint_value;
+			Value.element_len = static_cast<uint32>(sizeof(Value.uint_value));
+			Value.array_len = 1;
+			break;
+		case ECborCode::TextString:
+			Value.wide_string = Context.AsString();
+			Value.type = MetaDataValueType::WideString;
+			Value.data_ptr = *Value.wide_string;
+			Value.element_len = static_cast<uint32>(sizeof(wchar_t));
+			Value.array_len = static_cast<uint32>(Value.wide_string.Len());
+			break;
+		case ECborCode::ByteString:
+		{
+			TArrayView<const uint8> Bytes = Context.AsByteArray();
+			Value.type = MetaDataValueType::ByteString;
+			Value.data_ptr = Bytes.GetData();
+			Value.element_len = 1;
+			Value.array_len = static_cast<uint32>(Bytes.Num());
+			break;
+		}
+		case ECborCode::Prim:
+		{
+			auto RawCode = Context.RawCode();
+			if (RawCode == (ECborCode::Prim | ECborCode::Value_4Bytes))
+			{
+				Value.double_value = Context.AsFloat();
+				Value.type = MetaDataValueType::Double;
+				Value.data_ptr = &Value.double_value;
+				Value.element_len = static_cast<uint32>(sizeof(Value.double_value));
+				Value.array_len = 1;
+			}
+			else if (RawCode == (ECborCode::Prim | ECborCode::Value_8Bytes))
+			{
+				Value.double_value = Context.AsDouble();
+				Value.type = MetaDataValueType::Double;
+				Value.data_ptr = &Value.double_value;
+				Value.element_len = static_cast<uint32>(sizeof(Value.double_value));
+				Value.array_len = 1;
+			}
+			else if (RawCode == (ECborCode::Prim | ECborCode::True) || RawCode == (ECborCode::Prim | ECborCode::False))
+			{
+				Value.bool_value = Context.AsBool();
+				Value.type = MetaDataValueType::Bool;
+				Value.data_ptr = &Value.bool_value;
+				Value.element_len = static_cast<uint32>(sizeof(Value.bool_value));
+				Value.array_len = 1;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+
+		if (Value.type == MetaDataValueType::None)
+		{
+			Value.type = MetaDataValueType::UnSupport;
+		}
+	}
+
+	CborWalkResult EmitCborMetaDataValue(
+		FCborContext const& Context,
+		CborMetaDataValue const& Key,
+		TArray<uint32> const& Stack,
+		MetaDataForeachFunction ForeachFunc,
+		void* ForeachObject
+	)
+	{
+		CborMetaDataValue Value;
+		DecodeCborMetaDataValue(Context, Value);
+
+		bool const Continue = (*ForeachFunc)(
+			ForeachObject,
+			Stack.GetData(),
+			static_cast<uint32>(Stack.Num()),
+			Key.type,
+			Key.data_ptr,
+			Key.element_len,
+			Key.array_len,
+			Value.type,
+			Value.data_ptr,
+			Value.element_len,
+			Value.array_len
+		);
+		return Continue ? CborWalkResult::Continue : CborWalkResult::Stop;
+	}
+
+	CborWalkResult ProcessCborMetaDataValue(
+		FCborReader& Reader,
+		FCborContext const& Context,
+		CborMetaDataValue const& Key,
+		TArray<uint32>& Stack,
+		MetaDataForeachFunction ForeachFunc,
+		void* ForeachObject
+	);
+
+	CborWalkResult ProcessCborMap(
+		FCborReader& Reader,
+		FCborContext const& MapContext,
+		TArray<uint32>& Stack,
+		MetaDataForeachFunction ForeachFunc,
+		void* ForeachObject
+	)
+	{
+		bool const Finite = MapContext.IsFiniteContainer();
+		uint64 const PairCount = Finite ? MapContext.AsLength() / 2 : 0;
+		uint32 PairIndex = 0;
+
+		while (true)
+		{
+			if (Finite && PairIndex >= PairCount)
+			{
+				break;
+			}
+
+			FCborContext KeyContext;
+			if (!Reader.ReadNext(KeyContext))
+			{
+				return CborWalkResult::Error;
+			}
+			if (KeyContext.IsBreak())
+			{
+				return Finite ? CborWalkResult::Error : CborWalkResult::Continue;
+			}
+
+			CborMetaDataValue Key;
+			if (KeyContext.IsContainer())
+			{
+				if (!Reader.SkipContainer(KeyContext.MajorType()))
+				{
+					return CborWalkResult::Error;
+				}
+				Key.type = MetaDataValueType::UnSupport;
+			}
+			else
+			{
+				DecodeCborMetaDataValue(KeyContext, Key);
+			}
+
+			FCborContext ValueContext;
+			if (!Reader.ReadNext(ValueContext))
+			{
+				return CborWalkResult::Error;
+			}
+			if (ValueContext.IsBreak())
+			{
+				return CborWalkResult::Error;
+			}
+
+			Stack.Add(PairIndex);
+			CborWalkResult const Result = ProcessCborMetaDataValue(
+				Reader, ValueContext, Key, Stack, ForeachFunc, ForeachObject
+			);
+			Stack.Pop();
+			if (Result != CborWalkResult::Continue)
+			{
+				return Result;
+			}
+			++PairIndex;
+		}
+
+		if (Finite)
+		{
+			FCborContext EndContext;
+			if (!Reader.ReadNext(EndContext) || !EndContext.IsBreak())
+			{
+				return CborWalkResult::Error;
+			}
+		}
+		return CborWalkResult::Continue;
+	}
+
+	CborWalkResult ProcessCborMetaDataValue(
+		FCborReader& Reader,
+		FCborContext const& Context,
+		CborMetaDataValue const& Key,
+		TArray<uint32>& Stack,
+		MetaDataForeachFunction ForeachFunc,
+		void* ForeachObject
+	)
+	{
+		switch (Context.MajorType())
+		{
+		case ECborCode::Map:
+			return ProcessCborMap(Reader, Context, Stack, ForeachFunc, ForeachObject);
+		case ECborCode::Array:
+		{
+			bool const Continue = (*ForeachFunc)(
+				ForeachObject,
+				Stack.GetData(),
+				static_cast<uint32>(Stack.Num()),
+				Key.type,
+				Key.data_ptr,
+				Key.element_len,
+				Key.array_len,
+				MetaDataValueType::UnSupport,
+				nullptr,
+				0,
+				0
+			);
+			if (!Continue)
+			{
+				return CborWalkResult::Stop;
+			}
+			if (!Reader.SkipContainer(ECborCode::Array))
+			{
+				return CborWalkResult::Error;
+			}
+			return CborWalkResult::Continue;
+		}
+		default:
+			return EmitCborMetaDataValue(Context, Key, Stack, ForeachFunc, ForeachObject);
 		}
 	}
 
@@ -167,7 +457,7 @@ namespace UEBabyPram::InsightParser
 		MetaDataFormat Format,
 		uint8 const* Data,
 		uint32 DataLen,
-		bool (*ForeachFunc) (void* Object, uint32 Index, char const* Name, uint32 NameLen, MetaDataValueType type, void const* DataPtr, uint32 ArrayLen),
+		MetaDataForeachFunction ForeachFunc,
 		void* ForeachObject
 	)
 	{
@@ -178,7 +468,7 @@ namespace UEBabyPram::InsightParser
 			case MetaDataFormat::EventData:
 				{
 					auto& EventData = *reinterpret_cast<UE::Trace::IAnalyzer::FEventData const*>(Data);
-					auto Types = EventData.GetTypeInfo();
+					auto& Types = EventData.GetTypeInfo();
 					uint32 Index = 0;
 					while (true)
 					{
@@ -207,18 +497,66 @@ namespace UEBabyPram::InsightParser
 							break;
 						}
 						case UE::Trace::IAnalyzer::FEventFieldInfo::EType::AnsiString:
+						{
+							uint32 const Stack = Index;
+							FAnsiStringView Name = Info->GetName();
+							FAnsiStringView Value;
+							EventData.GetString(Info->GetName(), Value);
+							Continue = (*ForeachFunc)(
+								ForeachObject,
+								&Stack,
+								1,
+								MetaDataValueType::ByteString,
+								Name.GetData(),
+								1,
+								static_cast<uint32>(Name.Len()),
+								MetaDataValueType::ByteString,
+								Value.GetData(),
+								1,
+								static_cast<uint32>(Value.Len())
+							);
+							break;
+						}
 						case UE::Trace::IAnalyzer::FEventFieldInfo::EType::WideString:
 						{
+							uint32 const Stack = Index;
 							FAnsiStringView Name = Info->GetName();
-							FString String;
-							EventData.GetString(Info->GetName(), String);
-							FStringView StringView = String;
-							Continue = (*ForeachFunc)(ForeachObject, Index, Name.GetData(), Name.Len(), MetaDataValueType::WideString, StringView.GetData(), StringView.Len());
+							FWideStringView Value;
+							EventData.GetString(Info->GetName(), Value);
+							Continue = (*ForeachFunc)(
+								ForeachObject,
+								&Stack,
+								1,
+								MetaDataValueType::ByteString,
+								Name.GetData(),
+								1,
+								static_cast<uint32>(Name.Len()),
+								MetaDataValueType::WideString,
+								Value.GetData(),
+								static_cast<uint32>(sizeof(wchar_t)),
+								static_cast<uint32>(Value.Len())
+							);
 							break;
 						}
 						default:
-							Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::UnSupport, nullptr, 0);
+						{
+							uint32 const Stack = Index;
+							FAnsiStringView Name = Info->GetName();
+							Continue = (*ForeachFunc)(
+								ForeachObject,
+								&Stack,
+								1,
+								MetaDataValueType::ByteString,
+								Name.GetData(),
+								1,
+								static_cast<uint32>(Name.Len()),
+								MetaDataValueType::UnSupport,
+								nullptr,
+								0,
+								0
+							);
 							break;
+						}
 						}
 						if (!Continue)
 							break;
@@ -231,62 +569,38 @@ namespace UEBabyPram::InsightParser
 				FMemoryReaderView MemoryReader(TArrayView<uint8 const>{Data, static_cast<int>(DataLen)});
 				FCborReader CborReader(&MemoryReader, ECborEndianness::StandardCompliant);
 				FCborContext CborContext;
-				bool Continue = true;
+				TArray<uint32> Stack;
+				CborMetaDataValue NoKey;
+				bool Stopped = false;
 				uint32 Index = 0;
-				while (CborReader.ReadNext(CborContext) && Continue)
+				while (!Stopped && CborReader.ReadNext(CborContext))
 				{
-					auto MajorType = CborContext.MajorType();
-					switch (MajorType)
+					if (CborContext.IsBreak())
 					{
-					case ECborCode::Int:
-					{
-						auto Value = CborContext.AsInt();
-						Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::Int64, &Value, 1);
 						break;
 					}
-					case ECborCode::Uint:
+
+					Stack.Reset();
+					Stack.Add(Index);
+					CborWalkResult const Result = ProcessCborMetaDataValue(
+						CborReader, CborContext, NoKey, Stack, ForeachFunc, ForeachObject
+					);
+					if (Result == CborWalkResult::Error)
 					{
-						auto Value = CborContext.AsUInt();
-						Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::UInt64, &Value, 1);
-						break;
+						return false;
 					}
-					case ECborCode::TextString:
+					if (Result == CborWalkResult::Stop)
 					{
-						auto String = CborContext.AsString();
-						FStringView StringView = String;
-						Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::WideString, StringView.GetData(), StringView.Len());
-						break;
+						Stopped = true;
 					}
-					case ECborCode::Prim:
-					{
-						auto RawCode = CborContext.RawCode();
-						if (RawCode == (ECborCode::Prim | ECborCode::Value_4Bytes))
-						{
-							double Value = CborContext.AsFloat();
-							Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::Double, &Value, 1);
-							break;
-						}
-						else if (RawCode == (ECborCode::Prim | ECborCode::Value_8Bytes))
-						{
-							double Value = CborContext.AsDouble();
-							Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::Double, &Value, 1);
-						}
-						else if (RawCode == (ECborCode::Prim | ECborCode::True) || RawCode == (ECborCode::Prim | ECborCode::False))
-						{
-							bool Value = CborContext.AsBool();
-							Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::Bool, &Value, 1);
-						}
-						else{
-							Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::UnSupport, nullptr, 0);
-						}
-						break;
-					}
-					default:
-						Continue = (*ForeachFunc)(ForeachObject, Index, nullptr, 0, MetaDataValueType::UnSupport, nullptr, 0);
-						break;
-					}
-					Index += 1;
+					++Index;
 				}
+
+				if (CborReader.IsError())
+				{
+					return false;
+				}
+				return true;
 			}
 			}
 			return true;
@@ -523,6 +837,189 @@ namespace UEBabyPram::InsightParser
 			(*Function)(Object, nullptr, 0, MetaDataSpaceType::Field);
 		}
 
+		return true;
+	}
+
+	namespace
+	{
+		template<typename ValueType>
+		void WriteMetaDataCborArray(
+			FCborWriter& CborWriter,
+			UE::Trace::IAnalyzer::TArrayReader<ValueType> const& Reader
+		)
+		{
+			uint32 const Count = Reader.Num();
+			if (Count == 0)
+			{
+				CborWriter.WriteNull();
+				return;
+			}
+
+			CborWriter.WriteContainerStart(ECborCode::Array, Count);
+			for (uint32 Index = 0; Index < Count; ++Index)
+			{
+				ValueType const Value = Reader[Index];
+				CborWriter.WriteValue(Value);
+			}
+		}
+
+		void WriteMetaDataCborValue(
+			FCborWriter& CborWriter,
+			UE::Trace::IAnalyzer::FEventData const& EventData,
+			UE::Trace::IAnalyzer::FEventFieldInfo const& FieldInfo
+		)
+		{
+			using EType = UE::Trace::IAnalyzer::FEventFieldInfo::EType;
+			char const* const FieldName = FieldInfo.GetName();
+
+			if (FieldInfo.GetType() == EType::AnsiString)
+			{
+				FAnsiStringView View;
+				EventData.GetString(FieldName, View);
+				CborWriter.WriteValue(reinterpret_cast<char const*>(View.GetData()), View.Len());
+				return;
+			}
+
+			if (FieldInfo.GetType() == EType::WideString)
+			{
+				FString String;
+				EventData.GetString(FieldName, String);
+				CborWriter.WriteValue(String);
+				return;
+			}
+
+			if (FieldInfo.IsArray())
+			{
+				switch (FieldInfo.GetType())
+				{
+				case EType::Integer:
+					WriteMetaDataCborArray(CborWriter, EventData.GetArray<uint64>(FieldName));
+					break;
+				case EType::Float:
+					WriteMetaDataCborArray(CborWriter, EventData.GetArray<double>(FieldName));
+					break;
+				default:
+					CborWriter.WriteNull();
+					break;
+				}
+				return;
+			}
+
+			if (FieldInfo.GetType() == EType::Integer)
+			{
+				if (FieldInfo.IsSigned())
+				{
+					CborWriter.WriteValue(EventData.GetValue<int64>(FieldName));
+				}
+				else
+				{
+					CborWriter.WriteValue(EventData.GetValue<uint64>(FieldName));
+				}
+				return;
+			}
+
+			if (FieldInfo.GetType() == EType::Float)
+			{
+				CborWriter.WriteValue(EventData.GetValue<double>(FieldName));
+				return;
+			}
+
+			CborWriter.WriteNull();
+		}
+	}
+
+	bool BaseParser::SerializeMetaData(
+		MetaDataFormat Format,
+		uint8 const* Data,
+		uint32 DataLen,
+		bool (*FieldFunction)(void* Object, MetaDataSpaceType Type, uint32 Index, char const*& Name, uint32& NameLen),
+		void* FieldObject,
+		void (*ResultFunction)(void* Object, uint8 const* data_ptr, uint32 data_len),
+		void* ResultObject
+	)
+	{
+		if (Data == nullptr || ResultFunction == nullptr)
+		{
+			return false;
+		}
+
+		switch (Format)
+		{
+		case MetaDataFormat::CborData:
+			ResultFunction(ResultObject, Data, DataLen);
+			return true;
+		case MetaDataFormat::EventData:
+			break;
+		default:
+			return false;
+		}
+
+		if (DataLen == 0)
+		{
+			return false;
+		}
+
+		auto const& EventData = *reinterpret_cast<UE::Trace::IAnalyzer::FEventData const*>(Data);
+
+		if (FieldFunction == nullptr)
+		{
+			TArray<uint8> CborData;
+			EventData.SerializeToCbor(CborData);
+			ResultFunction(ResultObject, CborData.GetData(), static_cast<uint32>(CborData.Num()));
+			return true;
+		}
+
+		auto const& TypeInfo = EventData.GetTypeInfo();
+		uint32 const FieldCount = TypeInfo.GetFieldCount();
+
+		TArray<uint8> CborData;
+		{
+			FMemoryWriter MemoryWriter(CborData, false, true);
+			FCborWriter CborWriter(&MemoryWriter, ECborEndianness::StandardCompliant);
+
+			TArray<char> NameBuffer;
+			for (uint32 Index = 0; Index < FieldCount; ++Index)
+			{
+				char const* Name = nullptr;
+				uint32 NameLen = 0;
+				if (!FieldFunction(FieldObject, MetaDataSpaceType::Field, Index, Name, NameLen))
+				{
+					break;
+				}
+				if (Name == nullptr || NameLen == 0)
+				{
+					return false;
+				}
+
+				NameBuffer.Reset();
+				NameBuffer.Append(Name, NameLen);
+				NameBuffer.Add('\0');
+
+				UE::Trace::IAnalyzer::FEventFieldInfo const* FieldInfo = nullptr;
+				int32 const FieldIndex = TypeInfo.GetFieldIndex(NameBuffer.GetData());
+				if (FieldIndex >= 0)
+				{
+					FieldInfo = TypeInfo.GetFieldInfo(static_cast<uint32>(FieldIndex));
+				}
+				if (FieldInfo == nullptr)
+				{
+					// The name may be a descriptive name which the EventData does not carry, so the field at the
+					// same index is used as the fallback.
+					FieldInfo = TypeInfo.GetFieldInfo(Index);
+				}
+
+				if (FieldInfo != nullptr)
+				{
+					WriteMetaDataCborValue(CborWriter, EventData, *FieldInfo);
+				}
+				else
+				{
+					CborWriter.WriteNull();
+				}
+			}
+		}
+
+		ResultFunction(ResultObject, CborData.GetData(), static_cast<uint32>(CborData.Num()));
 		return true;
 	}
 }
