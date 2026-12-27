@@ -107,6 +107,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 
   -ef, --event_flame_graph <query>
       The same subtrees folded into a flame graph, or into a folded stack file when -fs names one.
+      The statistics and the report are split by ThreadId: every thread has its own -mvc longest
+      trees and its own section, which reports its ThreadName, ThreadID and Total.
 
   -ts, --thread_search <regex>
       Every thread whose whole name is matched.
@@ -179,7 +181,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -csv, --csv <path>           Write the report as CSV instead of the text report, for -es, -ms, -mv
                                and the default mode.
   -fs, --folded_stack <path>   Write the flame graph of -ef as a folded stack file: one call path
-                               per line with the self time of the path in microseconds.
+                               per line with the self time of the path in microseconds, prefixed
+                               with ThreadName:<thread name>(<thread id>).
   -mlc, --max_location_count <count>
                                How many event locations -r reports, 0 for no limit, default is 256.
   -tx, --top_count <count>     How many occurrences -es reports in its top list, default is 5.
@@ -190,7 +193,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
                                How many events -es reports per query, ordered by -esr, 0 for no limit,
                                default is 10000.
   -mvc, --max_view_count <count>
-                               How many of the longest stack trees -ed and -ef keep, default is 10.
+                               How many of the longest stack trees -ed keeps, or each thread of -ef
+                               keeps, default is 10.
                                Unlike -mnc and -md, 0 keeps no view at all, so the report is empty.
   -mnc, --max_node_count <count>
                                How many nodes of one reported tree -ed prints, 0 for no limit, the

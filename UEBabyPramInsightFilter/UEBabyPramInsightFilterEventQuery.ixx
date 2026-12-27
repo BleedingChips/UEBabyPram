@@ -271,6 +271,13 @@ export namespace UEBabyPram::InsightFilter
 		// ranges of the query which kept it.
 		std::optional<std::size_t> FindMatchedQuery(ThreadCPUEventView event_scope) const;
 
+		// Acquire one read lock of the mapping and match trees under it, so a batch of stack trees only takes the
+		// read lock once. The unlocked methods below require that the caller holds the read lock.
+		using ReadLock = std::shared_lock<std::shared_mutex>;
+		ReadLock AcquireReadLock() const { return ReadLock(mutex); }
+		std::optional<std::size_t> FindMatchedQueryUnlocked(ThreadCPUEventView event_scope) const;
+		bool IsTreeInsideTimeUnlocked(std::size_t query_index, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const;
+
 		// Whether the whole stack tree satisfies the time condition of the query, which is the condition of the
 		// parsers which report a whole tree instead of the occurrences: such a parser selects the tree itself with
 		// the time condition, so a [begin, end] range keeps the tree only when the range contains it, while a

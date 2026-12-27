@@ -23,7 +23,7 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | 事件统计 | `-es <query>` | 每个 query 的命中事件（按名分别统计或合并统计）：次数/总时长/均值/标准差 + Top Occurrence / Top Exclude Time + Duration/ExcludeTime 固定分组分布（只打印存在的分组及百分比）；`-esr` 选择排序模式 |
 | Exclude 排行 | `-ex <query>` | 当前暂时禁用 |
 | 详细调用树 | `-ed <query>` | 命中 query 的栈树（`-mvc`/`-mnc`/`-md` 限制规模） |
-| 火焰图 | `-ef <query>` | 折叠火焰图，`-fs` 导出折叠栈文件 |
+| 火焰图 | `-ef <query>` | 按 `ThreadId` 分开的折叠火焰图，报告同时输出 `ThreadName`；`-fs` 导出折叠栈文件 |
 | 线程搜索 | `-ts <regex>` | 线程名 + 数量 |
 | ContextSwitch | `-cs <query>` | 每个 Thread × Core：窗口内 Active 时间、占比、事件次数 |
 | 内存统计 | `-ms <query>` | 每个 tracker × tag：首末/最大最小/均值 + 趋势（区间、20/40/60/80% 点、斜率、斜率 σ） |
@@ -43,11 +43,12 @@ description: 用 UEBabyPramInsightFilter 分析 Unreal Insights .utrace：GameTh
 | `-o, --output <path>` | 报告写入文件（覆盖） |
 | `-a, --append <path>` | 报告追加到文件（与 `-o` 互斥） |
 | `-csv, --csv <path>` | 报告写 CSV（`-es`、`-ms`、`-mv`、默认模式） |
-| `-fs, --folded_stack <path>` | `-ef` 折叠栈输出 |
+| `-fs, --folded_stack <path>` | `-ef` 折叠栈输出，每行前缀 `ThreadName:<名称>(<ThreadId>)` |
 | `-mlc` / `-tx` | `-r` 位置数 / `-es` top 数（默认 256 / 5） |
 | `-meoc` | `-es` 每个 query 按 `-esr` 排序后应打印的事件数，0=不限（默认 10000） |
 | `-esr <mode>` | `-es` 排序：`mean_duration` / `mean_exclude_time` / `max_duration` / `max_exclude_time`（默认 `max_duration`） |
-| `-mvc` / `-mnc` / `-md` | `-ed`/`-ef` 视图数（10）/ 每视图节点数（100，0=不限）/ 最大深度（8，0=不限） |
+| `-mvc` | `-ed` 视图数（10）；`-ef` **每个线程**保留的最长树数（10） |
+| `-mnc` / `-md` | 每视图节点数（100，0=不限）/ 最大深度（8，0=不限） |
 | `-edf` | `-ed` 只打印 query 匹配的 EventID 节点；被省略的节点/路径用 `... (Not Matched)` 表示 |
 | `-mrf` / `-metc` | 默认模式：保留并详细分析的最长帧数（10）/ 排除时间条数（30）；所有帧都计入总耗时/帧数/帧率 |
 | `-msr <name\|mean\|max>` | `-ms` 行序，默认 `name`（先 tracker 后 tag） |
@@ -144,7 +145,9 @@ ExcludeStatisticParser Output:
 
 ### `-ef` 火焰图
 
-`-fs <path>` 直接写 folded stacks：每行 `a;b;c <整数>`，整数是该路径的**自耗时（不含子路径），单位微秒**，可直接用 `flamegraph.pl` / speedscope 出图。需要「谁最贵」的排名时用 Python 按叶子聚合。
+统计和报告按 `ThreadId` 分开：每个线程各自保留 `-mvc` 棵最长匹配树并分别聚合，报告按线程总耗时降序输出，线程段头为 `ThreadName:<名称>, ThreadID:<id>, Total:<时间>`（线程名缺失时显示 `<Unknow>`）。
+
+`-fs <path>` 直接写 folded stacks：每行 `ThreadName:<名称>(<id>);a;b;c <整数>`，整数是该路径的**自耗时（不含子路径），单位微秒**，可直接用 `flamegraph.pl` / speedscope 出图。需要「谁最贵」的排名时用 Python 按叶子聚合。
 
 ### `-ts` 线程搜索
 

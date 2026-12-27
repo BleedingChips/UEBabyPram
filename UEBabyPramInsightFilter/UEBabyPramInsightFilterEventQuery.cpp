@@ -778,6 +778,11 @@ namespace UEBabyPram::InsightFilter
 	std::optional<std::size_t> EventQueryMapping::FindMatchedQuery(ThreadCPUEventView event_scope) const
 	{
 		std::shared_lock lock(mutex);
+		return FindMatchedQueryUnlocked(event_scope);
+	}
+
+	std::optional<std::size_t> EventQueryMapping::FindMatchedQueryUnlocked(ThreadCPUEventView event_scope) const
+	{
 		if (queries.empty())
 		{
 			return std::nullopt;
@@ -886,6 +891,11 @@ namespace UEBabyPram::InsightFilter
 	bool EventQueryMapping::IsTreeInsideTime(std::size_t query_index, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
 	{
 		std::shared_lock lock(mutex);
+		return IsTreeInsideTimeUnlocked(query_index, tree_time_range);
+	}
+
+	bool EventQueryMapping::IsTreeInsideTimeUnlocked(std::size_t query_index, Potato::Misc::IndexSpan<DurationSec> tree_time_range) const
+	{
 		if (query_index >= queries.size())
 		{
 			return true;

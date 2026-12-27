@@ -49,9 +49,8 @@ export namespace UEBabyPram::InsightFilter
 			EventQuery query;
 			// The text which the query is built from, it is only reported with the flame graph.
 			std::u8string query_text;
-			// How many of the longest stack trees are aggregated, 0 for none. The trees are buffered and the buffer is
-			// only sorted when it carries more than this count plus half of it (capped at 200), and it is cut to this
-			// count when the analysis is done, so the report carries exactly the longest trees.
+			// How many of the longest stack trees of every thread are aggregated, 0 for none. The trees are buffered
+			// per thread and the report keeps this many longest trees of each thread, then groups them by thread.
 			std::size_t max_view_count = 10;
 			// The path of the folded stack file which the flame graph is written into instead of the text report, the
 			// file is created and its previous content is emptied. Every line of the file is one call path and the time
@@ -112,6 +111,8 @@ export namespace UEBabyPram::InsightFilter
 		{
 			StoredView(ThreadCPUEventView view, std::pmr::memory_resource* resource = std::pmr::get_default_resource())
 				: storage(view, resource) {}
+			explicit StoredView(ThreadCPUEvent&& value)
+				: storage(std::move(value)) {}
 
 			DurationSec duration = DurationSec::zero();
 			// The events of the kept stack tree and the identity of its thread, the aggregation converts it back into
@@ -119,34 +120,108 @@ export namespace UEBabyPram::InsightFilter
 			ThreadCPUEvent storage;
 		};
 
-		// Aggregate one kept stack tree into the flame graph.
-		void AggregateStackTree(ThreadCPUEventView event_scope);
+		struct ThreadIDHash
+		{
+			std::size_t operator()(ThreadID const& id) const noexcept
+			{
+				return std::hash<std::uint32_t>{}(id.id);
+			}
+		};
+
+		// The top views and their own lock for one thread. Local task samples use the same structure; only the global
+		// samples are ever shared, so only they contend on the lock.
+		struct ThreadStatistic
+		{
+			explicit ThreadStatistic(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+				: stored_views(resource) {}
+
+			std::unique_ptr<std::shared_mutex> mutex = std::make_unique<std::shared_mutex>();
+			std::pmr::vector<StoredView> stored_views;
+			DurationSec min_view_duration = DurationSec::zero();
+		};
+
+		// The final flame graph of one thread.
+		struct ThreadFlameGraph
+		{
+			ThreadFlameGraph(ThreadID id, std::string name, std::pmr::memory_resource* resource)
+				: thread_id(id)
+				, thread_name(std::move(name))
+				, nodes(resource) {}
+
+			ThreadID thread_id;
+			std::string thread_name;
+			std::pmr::vector<FlameNode> nodes;
+			DurationSec total_duration = DurationSec::zero();
+		};
+
+		struct TaskLocalState
+		{
+			std::unordered_map<ThreadID, ThreadStatistic, ThreadIDHash> statistics;
+			std::size_t sample_count = 0;
+		};
+
+		// Process one stored tree and add its matched views to the local statistics of the task. True is returned when
+		// the tree carried a matching sample.
+		bool ProcessEventTree(ThreadCPUEvent& event, std::size_t task_index);
+		bool ProcessEventTreeWithReadLock(ThreadCPUEvent& event, std::size_t task_index);
+		void AddStoredView(ThreadStatistic& statistic, ThreadCPUEvent& event, DurationSec duration);
+		// Merge the local statistics of one task into the global per-thread statistics. The directory map is guarded
+		// by statistics_directory_mutex and every global per-thread statistic is guarded by its own mutex. A
+		// non-blocking merge keeps the entries whose locks are busy.
+		bool MergeLocalStatistics(std::size_t task_index, bool blocking);
+		void MergeThreadStatistic(ThreadStatistic& target, ThreadStatistic& source);
+		void RetireMatchingTask();
+		void OnTaskContext(Potato::Task::Context& context) override;
+		void AsyncMatchingFunction(std::size_t task_index, Potato::Task::Context& context, Potato::Task::Node::Parameter& param, Potato::Task::Node& self);
+		// Aggregate one kept stack tree into the flame graph of its thread.
+		void AggregateStackTree(ThreadFlameGraph& graph, ThreadCPUEventView event_scope);
+		void BuildThreadGraphs();
 		// Write the flame graph into the folded stack file of Config::folded_stack_path instead of the text report:
 		// every line is one call path and the time which the path took on its own, the format of the folded stacks.
 		bool WriteFoldedStack() const;
 
+		static constexpr std::size_t local_sample_merge_threshold = 512;
+		static constexpr std::size_t pending_event_queue_multiplier = 10;
+		static constexpr std::size_t event_batch_size = 8;
+		static constexpr std::size_t max_worker_thread_count = 10;
+
 		std::pmr::unsynchronized_pool_resource resource;
+		std::pmr::synchronized_pool_resource shared_resource;
 		EventSpecManager events_manager;
 		// The query system which is built from Config::query, the ids of the events are resolved into
 		// it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;
-		// The scratch stack of the query walk, it is sized for every aggregated tree and reused.
-		std::vector<ThreadCPUEventView::EventStackEntry> find_stack;
-		// The storage of the nodes, the node 0 is the synthetic root of the graph.
-		std::pmr::vector<FlameNode> nodes;
 		std::u8string query_text;
-		// The stack trees which are kept, they are the Config::max_view_count longest ones which the query matches.
-		std::pmr::vector<StoredView> stored_views;
 		std::size_t max_view_count = 10;
 		// The count of the stored views which triggers a sort and a trim: the trees are buffered until the buffer
 		// carries max_view_count plus the slack, which is half of max_view_count capped at 200, and only a buffer
 		// which is over it is sorted, so the sort is paid for once per slack kept trees instead of once per tree.
 		std::size_t view_buffer_limit = 10;
-		// The shortest duration of the stored views, 0 while the buffer has never been sorted: a tree which is shorter
-		// than it can not be one of the longest trees, so it is dropped without entering the buffer.
-		DurationSec min_view_duration = DurationSec::zero();
 		// The path of the folded stack file which the flame graph is written into instead of the text report, it is
 		// described by Config::folded_stack_path.
 		std::optional<std::filesystem::path> folded_stack_path;
+
+		// The global statistics: ThreadId -> its own statistic. The directory map has one lock and every statistic
+		// has its own lock.
+		std::unordered_map<ThreadID, std::unique_ptr<ThreadStatistic>, ThreadIDHash> global_statistics;
+		std::mutex statistics_directory_mutex;
+		std::deque<TaskLocalState> task_local_states;
+		std::vector<ThreadFlameGraph> thread_graphs;
+
+		// The task context and the asynchronous matching tasks.
+		std::size_t matching_task_count = 1;
+		std::size_t worker_thread_count = 1;
+		std::atomic_bool stop_async{ true };
+		std::atomic<std::size_t> running_matching_task_count{ 0 };
+		Potato::Task::Context* task_context = nullptr;
+		std::vector<Potato::Task::Node::Ptr> async_nodes;
+
+		std::mutex reused_mutex;
+		std::vector<ThreadCPUEvent> reused_event_storage;
+
+		std::mutex event_view_mutex;
+		std::condition_variable event_view_cv;
+		std::deque<ThreadCPUEvent> pending_event_storage;
+		alignas(64) std::atomic<std::size_t> pending_event_count{ 0 };
 	};
 }
