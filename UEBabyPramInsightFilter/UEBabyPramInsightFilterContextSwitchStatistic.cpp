@@ -185,6 +185,11 @@ namespace UEBabyPram::InsightFilter
 		thread.count += 1;
 	}
 
+	void ContextSwitchStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
+	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
+	}
+
 	bool ContextSwitchStatisticParser::IsThreadStatisticRequired(ThreadSystemID thread_id)
 	{
 		auto cached = thread_filter.find(thread_id);
@@ -193,7 +198,7 @@ namespace UEBabyPram::InsightFilter
 			return cached->second;
 		}
 
-		auto info = GetThreadInfo(thread_id);
+		auto info = thread_manager.GetThreadInfo(thread_id);
 		if (!info || info->thread_name.empty())
 		{
 			// The thread is not discovered yet: it is not counted by this event, and the next event checks it
@@ -207,9 +212,9 @@ namespace UEBabyPram::InsightFilter
 		return required;
 	}
 
-	void ContextSwitchStatisticParser::AllAnalyzeDone()
+	void ContextSwitchStatisticParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		std::sort(observed_cores.begin(), observed_cores.end());
 
@@ -346,7 +351,7 @@ namespace UEBabyPram::InsightFilter
 		std::pmr::vector<ThreadReport> reports{ &resource };
 		for (auto const& entry : thread_statistics)
 		{
-			auto info = GetThreadInfo(entry.first);
+			auto info = thread_manager.GetThreadInfo(entry.first);
 			std::string_view name = info && !info->thread_name.empty()
 				? info->thread_name
 				: std::string_view{ "Unknown" };

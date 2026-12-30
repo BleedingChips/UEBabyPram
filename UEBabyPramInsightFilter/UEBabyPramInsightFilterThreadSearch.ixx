@@ -59,7 +59,7 @@ export namespace UEBabyPram::InsightFilter
 		// The thread info is analysed even when no flag is required, no event of the trace has to be
 		// parsed to know the threads.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// Every matched thread name, ordered by the name, the threads which share the name are merged

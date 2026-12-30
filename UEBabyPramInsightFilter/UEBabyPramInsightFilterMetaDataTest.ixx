@@ -20,7 +20,7 @@ export namespace UEBabyPram::InsightFilter
 	// the format and every field name. It also stores every metadata record which OnMetaData receives as CBOR and
 	// prints it in PrintToLog: the EventID name and format, every field with its value, and the metadata string
 	// formatted with the layout Format.
-	struct MetaDataTestParser : public Parser
+	struct MetaDataTestParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		struct Config
 		{
@@ -49,9 +49,19 @@ export namespace UEBabyPram::InsightFilter
 		MetaDataTestParser(MetaDataTestParser&&) = default;
 
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
+		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		virtual void OnMetaDataSpecDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper) override;
 		virtual void OnCPUScopeEventDiscovered(EventID event_id, std::u8string_view event_name) override;
 		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) override;
+		virtual void OnMetaData(
+			ThreadID thread_id,
+			EventID event_id,
+			std::uint32_t meta_data_id,
+			MetaDataFormat format,
+			std::uint8_t const* meta_data,
+			std::size_t meta_data_len
+		) override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 	protected:

@@ -148,7 +148,7 @@ namespace UEBabyPram::InsightFilter
 			|| flag == ParserRequireFlag::BOOK_MARKS;
 	}
 
-	void BookMarksParser::AllAnalyzeDone()
+	void BookMarksParser::Finish()
 	{
 		// The events of the trace are in the order of the time, but a trace which carries several streams can deliver
 		// them slightly out of order, so the report sorts them before it prints them.
@@ -156,7 +156,7 @@ namespace UEBabyPram::InsightFilter
 			return left.time < right.time;
 		});
 
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 	}
 
 	bool BookMarksParser::PrintToLog(Potato::Log::LogPrinter& printer)

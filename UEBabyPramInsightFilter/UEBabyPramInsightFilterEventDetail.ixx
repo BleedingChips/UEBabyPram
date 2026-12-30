@@ -36,7 +36,7 @@ export namespace UEBabyPram::InsightFilter
 	// cut back to the count, and the shortest kept tree is what the trees which follow are compared with. The events
 	// of the stack tree are copied into the storage of the parser, because the view of the stack tree only points into
 	// the storage of the analysis, which is reused after the stack tree is analyzed.
-	struct EventDetailParser : public Parser
+	struct EventDetailParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		struct Config
 		{
@@ -88,6 +88,7 @@ export namespace UEBabyPram::InsightFilter
 		EventDetailParser(EventDetailParser&&) = default;
 
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
@@ -100,7 +101,7 @@ export namespace UEBabyPram::InsightFilter
 		// its system thread id, so both of them are answered.
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		// Report every saved stack tree with the events which it carries, the analysis has to be done
 		// before this is called.
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
@@ -121,6 +122,7 @@ export namespace UEBabyPram::InsightFilter
 		// The streamed context switch events, the report reads the retained blocks of the saved stack trees.
 		ContextSwitchEventList context_switch_event_list;
 		EventSpecManager events_manager;
+		ThreadManager thread_manager;
 		// The query system which is built from Config::query, the ids of the events are resolved into
 		// it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;

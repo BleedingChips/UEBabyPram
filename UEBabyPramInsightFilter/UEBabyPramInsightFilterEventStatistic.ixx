@@ -36,7 +36,7 @@ export namespace UEBabyPram::InsightFilter
 	// blocks the parse loop:
 	//
 	// - OnCPUStackTree() only tests the thread and the time of the queries, then moves the ThreadCPUEvent into the
-	//   queue of the matching stage and gives the ParserThreadTimeLine a recycled empty tree to fill again. It returns
+	//   queue of the matching stage and gives the DefaultThreadTimeLine a recycled empty tree to fill again. It returns
 	//   at once.
 	// - AsyncQueryMatchingFunction() consumes the stored trees, matches them, and resolves the name and the exclude
 	//   time of every occurrence while the events of the tree are alive. The occurrences of one tree are handed to
@@ -61,7 +61,7 @@ export namespace UEBabyPram::InsightFilter
 	// An occurrence is accumulated into the count, the total duration and the total exclude time. The running standard
 	// deviation and the fixed-bucket histograms of the duration and the exclude time are updated in constant memory,
 	// and the top N (Config::top_count) longest occurrences are kept.
-	struct EventStatisticParser : public Parser
+	struct EventStatisticParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		enum class SortMode
 		{
@@ -206,12 +206,12 @@ export namespace UEBabyPram::InsightFilter
 			// The highest single duration and exclude time of the event.
 			DurationSec max_duration = DurationSec::zero();
 			DurationSec max_exclude_time = DurationSec::zero();
-			// The standard deviation of the duration of the single occurrence, which is built in AllAnalyzeDone().
+			// The standard deviation of the duration of the single occurrence, which is built in Finish().
 			DurationSec duration_standard_deviation = DurationSec::zero();
 			// The standard deviation of the exclude time of the single occurrence.
 			DurationSec exclude_time_standard_deviation = DurationSec::zero();
 			// The top N (Config::top_count) longest occurrences. The occurrences are buffered: the buffer is only sorted
-			// when it carries more than top_count plus the slack, and it is cut to top_count in AllAnalyzeDone().
+			// when it carries more than top_count plus the slack, and it is cut to top_count in Finish().
 			std::pmr::vector<TopEventOccurrence> top_occurrences;
 			// The shortest duration of the buffered occurrences, 0 while the buffer has never been sorted: an occurrence
 			// which is shorter than it can not be one of the longest ones, so it never enters the buffer.
@@ -396,6 +396,7 @@ export namespace UEBabyPram::InsightFilter
 		EventStatisticParser(Config config = {});
 
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
@@ -403,7 +404,7 @@ export namespace UEBabyPram::InsightFilter
 		// Only the threads which a query counts are analyzed.
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		virtual void OnTaskContext(Potato::Task::Context& context) override;
 
 		// The temporary buffers of one match walk: the matches which an outer match may still replace, and the scratch
@@ -545,6 +546,7 @@ export namespace UEBabyPram::InsightFilter
 
 		// The events manager dedups the discovered events and keeps their names.
 		EventSpecManager events_manager;
+		ThreadManager thread_manager;
 		// The query system which is built from Config::queries, the ids of the events are resolved into it when they
 		// are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;

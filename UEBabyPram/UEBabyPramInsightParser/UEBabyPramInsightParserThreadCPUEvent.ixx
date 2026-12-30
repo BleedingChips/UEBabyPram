@@ -159,10 +159,10 @@ export namespace UEBabyPram::InsightParser
 
 	// The owning version of the view of one stack tree (see ThreadCPUEventView).
 	//
-	// A view only points into the events of a ThreadCPUEvent which the parser builds, and the ParserThreadTimeLine
+	// A view only points into the events of a ThreadCPUEvent which the parser builds, and the DefaultThreadTimeLine
 	// hands the owning tree to the parser as an lvalue reference. A parser can read the tree through the view, or it
 	// can move the tree into its own queue for the asynchronous tasks. A tree which a parser moves out of the
-	// reference is replaced by an empty tree in the reference, so the ParserThreadTimeLine can fill it again for the
+	// reference is replaced by an empty tree in the reference, so the DefaultThreadTimeLine can fill it again for the
 	// next tree without allocating its events every time.
 	struct ThreadCPUEvent
 	{

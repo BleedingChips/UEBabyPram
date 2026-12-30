@@ -349,6 +349,15 @@ namespace UEBabyPram::InsightFilter
 		return flag == ParserRequireFlag::META_DATA;
 	}
 
+	std::unique_ptr<ThreadTimeLineInterface> MetaDataTestParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
+	}
+
+	void MetaDataTestParser::OnCPUStackTree(ThreadCPUEvent& event)
+	{
+	}
+
 	void MetaDataTestParser::OnMetaDataSpecDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper)
 	{
 		metadata_layout.Add(event_id, wrapper);
@@ -364,6 +373,18 @@ namespace UEBabyPram::InsightFilter
 				std::back_inserter(result.first->second)
 			);
 		}
+	}
+
+	void MetaDataTestParser::OnMetaData(
+		ThreadID thread_id,
+		EventID event_id,
+		std::uint32_t meta_data_id,
+		MetaDataFormat format,
+		std::uint8_t const* meta_data,
+		std::size_t meta_data_len
+	)
+	{
+		OnMetaData(event_id, meta_data_id, MetaDataWrapper{ format, meta_data, meta_data_len }, thread_id);
 	}
 
 	void MetaDataTestParser::OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id)

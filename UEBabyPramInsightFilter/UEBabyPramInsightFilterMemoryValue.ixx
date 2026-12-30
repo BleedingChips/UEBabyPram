@@ -153,7 +153,7 @@ export namespace UEBabyPram::InsightFilter
 		// The report resolves the id of every tag and of every tracker to its name, and it reports the value which the
 		// snapshots sampled for them, so the specs and the snapshots of the memory channel are both required.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()

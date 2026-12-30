@@ -61,7 +61,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnMemoryTagSetSpec(MemoryTagSetId tag_set_id, std::wstring_view tag_set_name) override;
 		// The snapshots are not read by this parser, so the memory analyzer does not register their route for it.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// The manager of the specs which the trace declares, the report is written from it.

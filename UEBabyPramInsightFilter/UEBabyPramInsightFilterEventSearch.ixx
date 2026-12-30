@@ -93,13 +93,13 @@ export namespace UEBabyPram::InsightFilter
 		// instance, but it is only stored and matched once, the same way as the event spec.
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// Every matched event name, ordered by the name, each name keeps its own locations and its
 		// own count, so the names which are matched by the same regex are never merged together.
 		std::span<EventNameStatistic const> GetEventNameStatistics() const { return event_name_statistics; }
-		// Count of the matched events, which is built in AllAnalyzeDone() from the events manager,
+		// Count of the matched events, which is built in Finish() from the events manager,
 		// it is the sum of the event count of every event name and is not affected by
 		// Config::max_location_count.
 		std::size_t GetMatchedEventCount() const { return matched_event_count; }
@@ -121,7 +121,7 @@ export namespace UEBabyPram::InsightFilter
 		EventSpecManager events_manager;
 		// One statistic per matched event name, ordered by the name.
 		std::pmr::vector<EventNameStatistic> event_name_statistics;
-		// The ids of the matched events, it is used in AllAnalyzeDone() to pick the matched events
+		// The ids of the matched events, it is used in Finish() to pick the matched events
 		// out of the events manager.
 		std::pmr::unordered_set<EventID> matched_event_ids;
 		std::shared_ptr<re2::RE2> matcher;

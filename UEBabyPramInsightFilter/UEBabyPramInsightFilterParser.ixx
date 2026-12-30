@@ -21,6 +21,7 @@ export namespace UEBabyPram::InsightFilter
 	struct Parser : public InsightParser::ParserInterface
 	{
 		virtual ~Parser() = default;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override { return nullptr; }
 		virtual bool PrintToLog(Potato::Log::LogPrinter& printer) { return false; }
 		virtual void OnTaskContext(Potato::Task::Context& context) {}
 	};
@@ -181,7 +182,7 @@ export namespace UEBabyPram::InsightFilter
 	//
 	// A parser which walks every stack tree costs the parse thread one walk per tree. This queue moves that walk to
 	// the tasks: the parse thread moves the ThreadCPUEvent into the queue and replaces it with a recycled empty tree
-	// for the ParserThreadTimeLine, and a task analyzes the tree with the analyzer of the queue. A tree is moved only
+	// for the DefaultThreadTimeLine, and a task analyzes the tree with the analyzer of the queue. A tree is moved only
 	// when the parser asked for it (see Push), so the quick tests of the parser are what keeps the copy from being
 	// paid for every tree.
 	//
@@ -204,7 +205,7 @@ export namespace UEBabyPram::InsightFilter
 		std::size_t GetTaskCount() const { return task_count; }
 
 		// The parse thread moves one tree into the queue and gets a recycled empty tree in the reference, so the
-		// ParserThreadTimeLine can fill it again for the next tree.
+	// DefaultThreadTimeLine can fill it again for the next tree.
 		void Push(ThreadCPUEvent& event);
 
 		// Create the threads and the tasks of the task context and start the analysis, and analyze the trees which are
@@ -532,7 +533,7 @@ export namespace UEBabyPram::InsightFilter
 
 	inline void AsyncTreeQueue::Push(ThreadCPUEvent& event)
 	{
-		// The tree is moved into the queue, and the reference which the ParserThreadTimeLine keeps is given a recycled
+	// The tree is moved into the queue, and the reference which the DefaultThreadTimeLine keeps is given a recycled
 		// empty tree, so the timeline still has a storage to fill for the next tree without copying the events.
 		std::size_t const pending_limit = 6 * task_count;
 		while (

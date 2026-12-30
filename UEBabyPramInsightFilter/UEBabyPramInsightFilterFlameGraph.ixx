@@ -38,7 +38,7 @@ export namespace UEBabyPram::InsightFilter
 	// matched is aggregated with its whole subtree, and a match which is nested inside another match is already a
 	// part of the subtree of that outer match, so the flame graph is the breakdown of the matched subtrees instead
 	// of the whole stack tree. The events which only complete the P or the C condition are never aggregated.
-	struct EventFlameGraphParser : public Parser
+	struct EventFlameGraphParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		struct Config
 		{
@@ -65,6 +65,7 @@ export namespace UEBabyPram::InsightFilter
 		EventFlameGraphParser(EventFlameGraphParser&&) = default;
 
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
@@ -76,7 +77,7 @@ export namespace UEBabyPram::InsightFilter
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
 		// The stack trees which are kept are aggregated here, the aggregation of a stack tree needs its events, which
 		// are only complete after the whole trace is analyzed together with the longest ones which are kept.
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		// Report the flame graph, the analysis has to be done before this is called.
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
 		// command line instead of being accepted with a condition which the parser would silently ignore.
@@ -188,6 +189,7 @@ export namespace UEBabyPram::InsightFilter
 		std::pmr::unsynchronized_pool_resource resource;
 		std::pmr::synchronized_pool_resource shared_resource;
 		EventSpecManager events_manager;
+		ThreadManager thread_manager;
 		// The query system which is built from Config::query, the ids of the events are resolved into
 		// it when they are discovered, so the stack tree is never matched by a name.
 		EventQueryMapping query_mapping;

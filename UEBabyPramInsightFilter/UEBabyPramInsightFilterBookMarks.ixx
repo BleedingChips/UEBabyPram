@@ -66,7 +66,7 @@ export namespace UEBabyPram::InsightFilter
 		// Both the specs and the events are read by the report.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// The specs and the selected events which the trace declared.

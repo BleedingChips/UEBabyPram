@@ -15,7 +15,7 @@ namespace UEBabyPram::InsightFilter
 export namespace UEBabyPram::InsightFilter
 {
 
-	struct GameThreadParser : public Parser
+	struct GameThreadParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		struct Config
 		{
@@ -35,6 +35,7 @@ export namespace UEBabyPram::InsightFilter
 		};
 
 		void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
@@ -44,8 +45,8 @@ export namespace UEBabyPram::InsightFilter
 		// The thread is only required when it is the game thread, which is the thread which the frames are recorded on.
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
-		// The tasks which analyze the kept frames, see AllAnalyzeDone().
+		virtual void Finish() override;
+		// The tasks which analyze the kept frames, see Finish().
 		virtual void OnTaskContext(Potato::Task::Context& context) override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 		GameThreadParser(Config config = {});
@@ -66,6 +67,7 @@ export namespace UEBabyPram::InsightFilter
 		ContextSwitchEventList context_switch_event_list;
 		ContextSwitchStatisList context_switch_statis_list;
 		EventSpecManager events_manager;
+		ThreadManager thread_manager;
 
 		struct FrameRecord
 		{

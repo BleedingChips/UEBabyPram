@@ -151,7 +151,7 @@ export namespace UEBabyPram::InsightFilter
 		// The memory analyzer registers the LLM routes only when the memory channel is required, and no CPU event, event
 		// spec, context switch or meta data is needed by this parser.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		// The conditions of a query which the parser reads: a query which carries another condition is rejected by the
 		// command line instead of being accepted with a condition which the parser would silently ignore.
 		static constexpr QueryConditionFlag AcceptedQueryCondition()

@@ -10,17 +10,19 @@ namespace UEBabyPram::InsightParser
 		virtual int32 Read(void* Data, uint32 Size) = 0;
 	};
 
-	struct ThreadTimeLineInterface
-	{
-		virtual void AppendBeginEvent(double StartTime, uint32 TimerId) = 0;
-		virtual void AppendEndEvent(double EndTime) = 0;
-		virtual ~ThreadTimeLineInterface() = default;
-	};
-
 	enum class MetaDataFormat
 	{
 		CborData,
 		EventData
+	};
+
+	struct ThreadTimeLineInterface
+	{
+		virtual void AppendBeginEvent(double StartTime, uint32 TimerId) {}
+		virtual void AppendEndEvent(double EndTime) {}
+		virtual void Finish() {}
+		virtual void AddMetaData(uint32 spec_id, uint32 meta_data_id, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len) {}
+		virtual ~ThreadTimeLineInterface() = default;
 	};
 
 	enum class ParserRequireFlag : std::size_t
@@ -111,10 +113,8 @@ namespace UEBabyPram::InsightParser
 		virtual void OnMemoryTagSnap(int32 tracker_id, double time, int64 const* tags, uint32 const* tags32, std::size_t tag_count, int64 const* sampled_value, std::size_t sampled_value_count) {}
 		virtual void OnBookMarksSpec(uint64 book_marks_id, int32 book_marks_line, wchar_t const* file_name, std::size_t file_name_len, wchar_t const* format_string, std::size_t format_string_len) {}
 		virtual void OnBookMarks(uint64 book_marks_id, double time, uint8 const* data, std::size_t data_length, uint32 call_stack_id) {}
-		virtual ThreadTimeLineInterface* GetThreadTimeLine(uint32 thread_id) = 0;
+		virtual ThreadTimeLineInterface* GetOrCreateThreadTimeLine(uint32 thread_id) = 0;
 		//virtual void AddThread(uint32 thread_id, uint32 thread_system_id, char const* thread_name) = 0;
-		virtual void AddMetaData(uint32 SpecId, uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 thread_id) { }
-		//virtual void SetMetadata(uint32 SpecId, uint32 MetaDataId, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, uint32 TimerId, uint32 ThreadId) {}
 		static bool TryReadFromMetaData(MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len, char const* field_name, wchar_t const*& out_string, std::size_t& string_len);
 		static void TestMetaData(MetaDataFormat format, uint8 const* meta_data, uint32 meta_data_len);
 		virtual void AllAnalyzeDone() {};

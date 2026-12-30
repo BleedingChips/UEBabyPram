@@ -656,10 +656,10 @@ namespace UEBabyPram::InsightFilter
 			|| flag == ParserRequireFlag::MEMORY_VALUE;
 	}
 
-	void MemoryValueParser::AllAnalyzeDone()
+	void MemoryValueParser::Finish()
 	{
 		// The time lines are collected while the trace is read, so only the base parser is completed.
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 	}
 
 	bool MemoryValueParser::PrintToLog(Potato::Log::LogPrinter& printer)

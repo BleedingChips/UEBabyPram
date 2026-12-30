@@ -67,10 +67,16 @@ namespace UEBabyPram::InsightFilter
 
 	void EventFlameGraphParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
 		// The thread condition of the query is resolved from the name of the thread once, so the
 		// stack tree only looks the thread of the tree up in the query, and IsThreadRequired() is
 		// answered from the same ids.
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+	}
+
+	std::unique_ptr<ThreadTimeLineInterface> EventFlameGraphParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
 	}
 
 	void EventFlameGraphParser::OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line)
@@ -112,7 +118,7 @@ namespace UEBabyPram::InsightFilter
 		// The events which are not carried by the stack tree carry the system thread id of the thread, so
 		// the id of the thread is looked up by it first, and a thread which is not discovered yet carries
 		// no info which the query could be matched with.
-		auto thread_info = GetThreadInfo(thread_system_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_system_id);
 		if (!thread_info)
 		{
 			return false;
@@ -204,9 +210,9 @@ namespace UEBabyPram::InsightFilter
 		event = std::move(replacement);
 	}
 
-	void EventFlameGraphParser::AllAnalyzeDone()
+	void EventFlameGraphParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		if (task_context != nullptr)
 		{
@@ -597,7 +603,7 @@ namespace UEBabyPram::InsightFilter
 			}
 
 			std::string thread_name;
-			if (auto thread_info = GetThreadInfo(thread_id); thread_info && !thread_info->thread_name.empty())
+			if (auto thread_info = thread_manager.GetThreadInfo(thread_id); thread_info && !thread_info->thread_name.empty())
 			{
 				thread_name = thread_info->thread_name;
 			}

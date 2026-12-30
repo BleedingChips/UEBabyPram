@@ -79,7 +79,13 @@ namespace UEBabyPram::InsightFilter
 
 	void ExcludeStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+	}
+
+	std::unique_ptr<ThreadTimeLineInterface> ExcludeStatisticParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
 	}
 
 	void ExcludeStatisticParser::RecordEventName(EventID id, std::u8string_view event_name)
@@ -514,7 +520,7 @@ namespace UEBabyPram::InsightFilter
 
 	bool ExcludeStatisticParser::IsThreadRequired(ThreadSystemID thread_system_id) const
 	{
-		auto thread_info = GetThreadInfo(thread_system_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_system_id);
 		if (!thread_info)
 		{
 			return false;
@@ -539,7 +545,7 @@ namespace UEBabyPram::InsightFilter
 		};
 	}
 
-	void ExcludeStatisticParser::AllAnalyzeDone()
+	void ExcludeStatisticParser::Finish()
 	{
 		// The tasks of the analysis drain the trees which are still queued and stop, and this thread waits for them.
 		tree_queue.StopAndWait();
@@ -672,7 +678,7 @@ namespace UEBabyPram::InsightFilter
 			return left_statistic.name < right_statistic.name;
 		});
 
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 	}
 
 	bool ExcludeStatisticParser::PrintToLog(Potato::Log::LogPrinter& printer)

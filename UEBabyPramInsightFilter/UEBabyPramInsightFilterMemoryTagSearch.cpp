@@ -92,10 +92,10 @@ namespace UEBabyPram::InsightFilter
 		return flag == ParserRequireFlag::MEMORY_TAG;
 	}
 
-	void MemoryTagSearchParser::AllAnalyzeDone()
+	void MemoryTagSearchParser::Finish()
 	{
 		// The manager keeps the specs in the order of the trace, so only the base parser is completed.
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 	}
 
 	bool MemoryTagSearchParser::PrintToLog(Potato::Log::LogPrinter& printer)

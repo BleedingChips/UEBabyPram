@@ -39,7 +39,7 @@ namespace UEBabyPram::InsightFilter
 		++scanned_event_count;
 
 		// An event without a name is never reported, every other event has to match the matcher.
-		// Only the id of the matched event is recorded, AllAnalyzeDone() filters the stored events
+		// Only the id of the matched event is recorded, Finish() filters the stored events
 		// with it, so the name does not have to be matched again.
 		if (!event_name.empty() && IsEventNameMatched(*matcher, event_name, encoded_event_name))
 		{
@@ -84,9 +84,9 @@ namespace UEBabyPram::InsightFilter
 		return flag == ParserRequireFlag::EVENT_SPEC;
 	}
 
-	void EventSearchParser::AllAnalyzeDone()
+	void EventSearchParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		event_name_statistics.clear();
 		matched_event_count = 0;

@@ -22,7 +22,7 @@ export namespace UEBabyPram::InsightFilter
 	// name is the key: every occurrence of the same name is counted into one statistic, and the occurrence which has
 	// the highest Exclude Time of the name is the one which the row reports. The row also carries the count, the mean,
 	// the median and the standard deviation of the Exclude Time of every occurrence of the name.
-	struct ExcludeStatisticParser : public Parser
+	struct ExcludeStatisticParser : public Parser, public DefaultThreadTimeLineReceiver
 	{
 		struct Config
 		{
@@ -71,13 +71,14 @@ export namespace UEBabyPram::InsightFilter
 		ExcludeStatisticParser(Config config = {});
 
 		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
+		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) override;
 		virtual void OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line) override;
 		virtual void OnCPUScopeEventDiscovered(EventID id, std::u8string_view event_name) override;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) override;
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
 		virtual bool IsThreadRequired(ThreadID thread_id) const override;
 		virtual bool IsThreadRequired(ThreadSystemID thread_system_id) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 		virtual void OnTaskContext(Potato::Task::Context& context) override;
 
@@ -137,7 +138,7 @@ export namespace UEBabyPram::InsightFilter
 		void RetireRecordingTask();
 		// Add one occurrence to the statistic of its event id, and replace the highest occurrence of the id when this
 		// one carries a higher Exclude Time. The name of the id is resolved when the analysis is done (see
-		// AllAnalyzeDone), so the analysis of a tree does not depend on the order of the discovery of the names.
+		// Finish), so the analysis of a tree does not depend on the order of the discovery of the names.
 		void RecordOccurrence(std::size_t slot, std::size_t event_id, Potato::Misc::IndexSpan<DurationSec> time_range, DurationSec exclude_time);
 		// Keep the highest top_occurrence_count Exclude Time occurrences of one statistic.
 		void InsertTopExcludeOccurrence(EventStatistic& statistic, DurationSec exclude_time, Potato::Misc::IndexSpan<DurationSec> time_range);
@@ -157,6 +158,7 @@ export namespace UEBabyPram::InsightFilter
 		// The events manager dedups the discovered events, so the query system is only asked about an event once, and
 		// the lookup of the dedup of the query system is skipped. The file and the line of the spec are not read here.
 		EventSpecManager events_manager;
+		ThreadManager thread_manager;
 
 		// The queue of the stored trees and the tasks which analyze them, and the scratch of every task slot.
 		AsyncTreeQueue tree_queue;
@@ -191,7 +193,7 @@ export namespace UEBabyPram::InsightFilter
 		std::pmr::vector<EventStatistic> event_statistics;
 		// The name of every event id, so an occurrence finds the name which it is counted by.
 		std::unordered_map<std::size_t, std::u8string> event_names;
-		// The event names ordered by the highest Exclude Time, the order is built in AllAnalyzeDone().
+		// The event names ordered by the highest Exclude Time, the order is built in Finish().
 		std::pmr::vector<std::size_t> report_order;
 		std::size_t top_count = 50;
 		std::size_t top_occurrence_count = 5;

@@ -342,10 +342,10 @@ namespace UEBabyPram::InsightFilter
 			|| flag == ParserRequireFlag::MEMORY_VALUE;
 	}
 
-	void MemoryStatisticParser::AllAnalyzeDone()
+	void MemoryStatisticParser::Finish()
 	{
 		// The statistics are accumulated while the trace is read, so only the base parser is completed.
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 	}
 
 	bool MemoryStatisticParser::PrintToLog(Potato::Log::LogPrinter& printer)

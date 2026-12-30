@@ -8,62 +8,6 @@ import UEBabyPramInsightParserThreadCPUEvent;
 namespace UEBabyPram::InsightParser
 {
 
-	void ParserThreadTimeLine::AppendBeginEvent(double start_time, std::uint32_t event_id)
-	{
-		auto start_time_duration = DurationSec{ start_time };
-		if (depth == 0)
-		{
-			// The parser may have replaced the tree with a recycled one of another thread, so the identity of this
-			// timeline is restored at the beginning of every tree.
-			event.Reset();
-			event.thread_id = thread_id;
-			event.system_thread_id = thread_system_id;
-		}
-		max_depth = std::max(max_depth, depth);
-		event.events.emplace_back(
-			EventID{ event_id },
-			start_time_duration,
-			depth
-		);
-		++depth;
-		last_time = start_time_duration;
-	}
-
-	void ParserThreadTimeLine::AppendEndEvent(double end_time)
-	{
-		DurationSec current_time = DurationSec{ end_time };
-		if (end_time == std::numeric_limits<double>::infinity())
-		{
-			current_time = last_time;
-		}
-		assert(depth > 0);
-		if (depth > 0)
-		{
-			--depth;
-		}
-		event.events.emplace_back(
-			EventID{},
-			current_time,
-			depth
-		);
-		last_time = current_time;
-		if (depth == 0)
-		{
-			event.max_depth = max_depth;
-			reference.OnCPUStackTree(event);
-			// A parser which moved the tree into its queue has replaced it with a recycled tree, and a parser which
-			// only read it leaves the tree here, so clearing it lets the next tree reuse the same storage either way.
-			event.Reset();
-			last_time = DurationSec::zero();
-			max_depth = 0;
-		}
-	}
-
-	ParserThreadTimeLine::~ParserThreadTimeLine()
-	{
-		assert(depth == 0);
-	}
-
 	std::wstring_view ParserInterface::CoverStringView(wchar_t const* ScopeName, std::size_t ScopeNameLen)
 	{
 		if (ScopeName != nullptr && ScopeNameLen > 0)
@@ -77,45 +21,25 @@ namespace UEBabyPram::InsightParser
 		return {};
 	}
 
-	ParserThreadTimeLine* ParserInterface::GetThreadTimeLine(uint32 thread_id)
+	ThreadTimeLineInterface* ParserInterface::GetOrCreateThreadTimeLine(uint32 thread_id)
 	{
-		auto ite = std::find_if(thread_timelines.begin(), thread_timelines.end(), [thread_id](const auto& timeline) {
-			return timeline.thread_id.id == thread_id;
-			});
+		ThreadID id{ thread_id };
+		auto ite = thread_timelines.find(id);
 		if (ite != thread_timelines.end())
 		{
-			if (ite->time_line)
-				return ite->time_line.get();
-			ite->time_line = std::unique_ptr<ParserThreadTimeLine>(new ParserThreadTimeLine{ ite->thread_id, ite->thread_system_id, *this });
-			if (ite->time_line)
-				return ite->time_line.get();
+			return ite->second.get();
 		}
 
-		return nullptr;
-	}
+		auto timeline = CreateThreadTimeLine(id);
+		if (!timeline)
+		{
+			return nullptr;
+		}
 
-	/*
-	void ParserInterface::AddThread(uint32 thread_id, char const* thread_name)
-	{
-		std::string_view thread_name_str;
-		if (thread_name != nullptr)
-		{
-			thread_name_str = std::string_view(thread_name);
-		}
-		auto new_timeline = std::unique_ptr<ParserThreadTimeLine>(new ParserThreadTimeLine{ thread_id, *this });
-		auto ite = std::find_if(thread_timelines.begin(), thread_timelines.end(), [thread_id](const auto& timeline) {
-			return timeline.thread_id == thread_id;
-			});
-		if (ite != thread_timelines.end())
-		{
-			ite->thread_name = thread_name_str;
-		}
-		else {
-			thread_timelines.emplace_back(TimeLineTuple{ thread_id, std::string{thread_name_str}, std::move(new_timeline) });
-		}
-		OnThreadDiscovered(thread_id, thread_name_str);
+		ThreadTimeLineInterface* raw_timeline = timeline.get();
+		thread_timelines.emplace(id, std::move(timeline));
+		return raw_timeline;
 	}
-	*/
 
 	/*
 	uint32 ParserInterface::OnCPUEventDiscovered(wchar_t const* event_name, std::size_t event_name_len, wchar_t const* file, std::size_t file_name_len, std::size_t line)
@@ -144,31 +68,6 @@ namespace UEBabyPram::InsightParser
 		{
 			auto& ref = time_infos[event_id.id];
 			return CPUEventInfo{ ref.id, ref.event_name, ref.file_name, ref.file_line };
-		}
-		return std::nullopt;
-	}
-
-	
-	auto ParserInterface::GetThreadInfo(ThreadID thread_id) const -> std::optional<ThreadInfo>
-	{
-		auto find = std::find_if(thread_timelines.begin(), thread_timelines.end(), [thread_id](const auto& timeline) {
-			return timeline.thread_id == thread_id;
-			});
-		if (find != thread_timelines.end())
-		{
-			return ThreadInfo{ find->thread_id, find->thread_system_id, find->thread_name };
-		}
-		return std::nullopt;
-	}
-
-	auto ParserInterface::GetThreadInfo(ThreadSystemID thread_id) const->std::optional<ThreadInfo>
-	{
-		auto find = std::find_if(thread_timelines.begin(), thread_timelines.end(), [thread_id](const auto& timeline) {
-			return timeline.thread_system_id == thread_id;
-			});
-		if (find != thread_timelines.end())
-		{
-			return ThreadInfo{ find->thread_id, find->thread_system_id, find->thread_name };
 		}
 		return std::nullopt;
 	}
@@ -337,29 +236,19 @@ namespace UEBabyPram::InsightParser
 	void ParserInterface::OnThreadDiscovered(uint32 thread_id, uint32 thread_system_id, char const* thread_name, std::size_t thread_name_len)
 	{
 		std::string_view thread_name_view{ thread_name, thread_name_len };
-		thread_timelines.emplace_back(
-			ThreadID{ thread_id },
-			ThreadSystemID{ thread_system_id },
-			std::string{ thread_name, thread_name_len },
-			std::unique_ptr<ParserThreadTimeLine>{}
-		);
 		OnThreadDiscovered(ThreadID{ thread_id }, ThreadSystemID{ thread_system_id }, thread_name_view);
 	}
 
 	void ParserInterface::AllAnalyzeDone()
 	{
-		for (auto& ite : thread_timelines)
+		for (auto& item : thread_timelines)
 		{
-			if (ite.time_line)
+			if (item.second)
 			{
-				while (ite.time_line->depth != 0 && ite.time_line->event.events.size() > 0)
-				{
-					ite.time_line->AppendEndEvent(
-						ite.time_line->last_time.count()
-					);
-				}
+				item.second->Finish();
 			}
 		}
+		Finish();
 	}
 
 }

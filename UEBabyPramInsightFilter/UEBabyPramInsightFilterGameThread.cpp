@@ -31,11 +31,17 @@ namespace UEBabyPram::InsightFilter
 
 	void GameThreadParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
 		if (!game_thread_id && thread_name == "GameThread")
 		{
 			game_thread_id = thread_id;
 			game_thread_system_id = thread_system_id;
 		}
+	}
+
+	std::unique_ptr<ThreadTimeLineInterface> GameThreadParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
 	}
 
 	bool GameThreadParser::IsParserRequired(ParserRequireFlag flag) const
@@ -168,9 +174,9 @@ namespace UEBabyPram::InsightFilter
 		analysis_task_count = PrepareTaskThreads(context);
 	}
 
-	void GameThreadParser::AllAnalyzeDone()
+	void GameThreadParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		// The whole trace is analyzed, so the final context switch blocks are completed before the frames are read.
 		context_switch_event_list.Flush();
@@ -702,7 +708,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The events are only stored for the game thread, so an event of a thread which is not discovered yet, or
 		// which is not the game thread, carries no time which is read.
-		auto thread_info = GetThreadInfo(thread_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_id);
 		if (!thread_info || !IsThreadRequired(thread_info->thread_id))
 		{
 			return;

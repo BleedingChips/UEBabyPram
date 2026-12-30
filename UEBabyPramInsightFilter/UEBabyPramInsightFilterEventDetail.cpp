@@ -35,10 +35,16 @@ namespace UEBabyPram::InsightFilter
 
 	void EventDetailParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
 		// The thread condition of the query is resolved from the name of the thread once, so the
 		// stack tree only looks the thread of the tree up in the query, and IsThreadRequired() is
 		// answered from the same ids.
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+	}
+
+	std::unique_ptr<ThreadTimeLineInterface> EventDetailParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
 	}
 
 	void EventDetailParser::OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line)
@@ -83,7 +89,7 @@ namespace UEBabyPram::InsightFilter
 		// The events which are not carried by the stack tree carry the system thread id of the thread, ex: the
 		// context switch event, so the id of the thread is looked up by it first, and a thread which is not
 		// discovered yet carries no info which the query could be matched with.
-		auto thread_info = GetThreadInfo(thread_system_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_system_id);
 		if (!thread_info)
 		{
 			return false;
@@ -98,7 +104,7 @@ namespace UEBabyPram::InsightFilter
 	{
 		// The context switch events are only stored for the threads which the query counts, so an event of a
 		// thread which is not discovered yet, or which the query does not count, carries no time which is read.
-		auto thread_info = GetThreadInfo(thread_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_id);
 		if (!thread_info || !query_mapping.IsThreadMatched(thread_info->thread_id))
 		{
 			return;
@@ -172,9 +178,9 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void EventDetailParser::AllAnalyzeDone()
+	void EventDetailParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		// The buffer is only sorted when it is over its limit, so a trace which ends before that keeps more than
 		// max_view_count trees: the buffer is cut to max_view_count here, so the report carries exactly the longest
@@ -233,7 +239,7 @@ namespace UEBabyPram::InsightFilter
 			// The time ranges only decide which stack trees are kept, not which events of a kept tree are
 			// reported, so the report of this view is not cut to the ranges whichever report it carries.
 			std::string_view thread_name{ "<Unknow>" };
-			if (auto thread_info = GetThreadInfo(event_scope.thread_id); thread_info && !thread_info->thread_name.empty())
+			if (auto thread_info = thread_manager.GetThreadInfo(event_scope.thread_id); thread_info && !thread_info->thread_name.empty())
 			{
 				thread_name = thread_info->thread_name;
 			}

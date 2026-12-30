@@ -73,10 +73,11 @@ export namespace UEBabyPram::InsightFilter
 		// Accumulate the ContextSwitch event of the thread on the core, the event is clipped to the time
 		// window of the query before its time is added.
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) override;
+		virtual void OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name) override;
 		// Only the ContextSwitch events are read. The CPU event, the event spec, the meta data and the memory
 		// channel are not required, and the thread info is reported by the analysis engine without a route.
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override;
-		virtual void AllAnalyzeDone() override;
+		virtual void Finish() override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 
 		// The conditions which the query of this parser accepts: it only reads the time window and the
@@ -107,6 +108,7 @@ export namespace UEBabyPram::InsightFilter
 		bool IsThreadStatisticRequired(ThreadSystemID thread_id);
 
 		std::pmr::unsynchronized_pool_resource resource;
+		ThreadManager thread_manager;
 		EventQuery query;
 		std::u8string query_text;
 		// The time window of the query, which is the merged and sorted slices of the time condition. It is

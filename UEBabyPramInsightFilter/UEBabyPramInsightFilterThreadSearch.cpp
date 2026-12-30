@@ -73,9 +73,9 @@ namespace UEBabyPram::InsightFilter
 		return false;
 	}
 
-	void ThreadSearchParser::AllAnalyzeDone()
+	void ThreadSearchParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		// Report the thread names in a stable order, the threads of the same name are already merged.
 		std::sort(threads.begin(), threads.end(), [](ThreadRecord const& left, ThreadRecord const& right) {

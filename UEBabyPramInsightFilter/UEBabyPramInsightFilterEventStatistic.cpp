@@ -300,9 +300,15 @@ namespace UEBabyPram::InsightFilter
 
 	void EventStatisticParser::OnThreadDiscovered(ThreadID thread_id, ThreadSystemID thread_system_id, std::string_view thread_name)
 	{
+		thread_manager.AddThread(thread_id, thread_system_id, thread_name);
 		// The thread condition of every query is resolved from the name of the thread once, the query system guards
 		// the ids itself because the matching tasks read them.
 		query_mapping.AddThread(thread_id, thread_system_id, thread_name);
+	}
+
+	std::unique_ptr<ThreadTimeLineInterface> EventStatisticParser::CreateThreadTimeLine(ThreadID thread_id)
+	{
+		return std::make_unique<DefaultThreadTimeLine>(thread_id, *this);
 	}
 
 	void EventStatisticParser::OnCPUEventDiscovered(EventID id, std::wstring_view event_name, std::wstring_view file_name, std::size_t file_line)
@@ -366,7 +372,7 @@ namespace UEBabyPram::InsightFilter
 	bool EventStatisticParser::IsThreadRequired(ThreadSystemID thread_system_id) const
 	{
 		// The events which are not carried by a stack tree carry the system id of the thread, so it is resolved first.
-		auto thread_info = GetThreadInfo(thread_system_id);
+		auto thread_info = thread_manager.GetThreadInfo(thread_system_id);
 		if (!thread_info)
 		{
 			return false;
@@ -809,9 +815,9 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void EventStatisticParser::AllAnalyzeDone()
+	void EventStatisticParser::Finish()
 	{
-		Parser::AllAnalyzeDone();
+		Parser::Finish();
 
 		// The parse thread only sets the finish marker. The matching tasks see it, drain all stored trees, and set the
 		// matching-complete marker. The recording tasks wait for that marker, drain all occurrences, merge their local
@@ -1519,7 +1525,7 @@ namespace UEBabyPram::InsightFilter
 
 				// The thread name is resolved from the id, it may be missing when the thread was never discovered.
 				std::string_view thread_name{ "<Unknow>" };
-				if (auto thread_info = GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
+				if (auto thread_info = thread_manager.GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
 				{
 					thread_name = thread_info->thread_name;
 				}
@@ -1549,7 +1555,7 @@ namespace UEBabyPram::InsightFilter
 				DisplayTimePoint end_time{ occurrence.time_range.End() };
 
 				std::string_view thread_name{ "<Unknow>" };
-				if (auto thread_info = GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
+				if (auto thread_info = thread_manager.GetThreadInfo(occurrence.thread_id); thread_info && !thread_info->thread_name.empty())
 				{
 					thread_name = thread_info->thread_name;
 				}

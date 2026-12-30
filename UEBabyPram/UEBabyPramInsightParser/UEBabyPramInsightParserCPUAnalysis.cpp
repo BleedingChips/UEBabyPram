@@ -252,10 +252,13 @@ namespace UEBabyPram::InsightParser
 			auto Metadata = EventData.GetArrayView<uint8>("Metadata");
 			if (Metadata.Num() > 0)
 			{
-				Parser.AddMetaData(SpecId, MetadataId, MetaDataFormat::CborData,
+				auto& ThreadState = GetOrAddThreadState(ThreadId, Context.ThreadInfo.GetName(), Context.ThreadInfo.GetSystemId());
+				ThreadState.Timeline->AddMetaData(
+					SpecId,
+					MetadataId,
+					MetaDataFormat::CborData,
 					Metadata.GetData(),
-					Metadata.NumBytes(),
-					ThreadId
+					Metadata.NumBytes()
 				);
 			}
 
@@ -442,7 +445,7 @@ namespace UEBabyPram::InsightParser
 							CborWriter.WriteValue(false);
 						}
 
-						Parser.AddMetaData(CoroutineTimerId, UINT32_MAX, MetaDataFormat::CborData, CborData.GetData(), CborData.Num(), ThreadState.ThreadId);
+						ThreadState.Timeline->AddMetaData(CoroutineTimerId, UINT32_MAX, MetaDataFormat::CborData, CborData.GetData(), CborData.Num());
 
 						FEventScopeState& ScopeState = ThreadState.ScopeStack.AddDefaulted_GetRef();
 						ScopeState.StartCycle = ActualCycle;
@@ -701,13 +704,12 @@ namespace UEBabyPram::InsightParser
 
 		if (Parser.IsParserRequired(ParserRequireFlag::META_DATA))
 		{
-			Parser.AddMetaData(
+			ThreadState.Timeline->AddMetaData(
 				SpecId,
 				0,
 				MetaDataFormat::EventData,
 				reinterpret_cast<uint8 const*>(&Context.EventData),
-				Context.EventData.GetSize(),
-				ThreadId
+				Context.EventData.GetSize()
 			);
 		}
 		/*
@@ -1127,13 +1129,7 @@ namespace UEBabyPram::InsightParser
 		{
 			ThreadState = new FThreadState();
 			ThreadState->ThreadId = ThreadId;
-			ThreadState->Timeline = Parser.GetThreadTimeLine(ThreadId);
-			if (ThreadState->Timeline == nullptr)
-			{
-				FAnsiStringView StringView{ ThreadName };
-				Parser.OnThreadDiscovered(ThreadId, ThreadSystemId, StringView.GetData(), StringView.Len());
-				ThreadState->Timeline = Parser.GetThreadTimeLine(ThreadId);
-			}
+			ThreadState->Timeline = Parser.GetOrCreateThreadTimeLine(ThreadId);
 			ThreadStatesMap.Add(ThreadId, ThreadState);
 
 			// Just in case the rest of Insight's reporting/analysis doesn't know about
