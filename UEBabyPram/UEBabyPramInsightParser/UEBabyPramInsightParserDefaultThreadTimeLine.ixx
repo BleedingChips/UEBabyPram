@@ -4,6 +4,7 @@ module;
 
 export module UEBabyPramInsightParserDefaultThreadTimeLine;
 
+import UEBabyPramInsightParser;
 import UEBabyPramInsightParserCommon;
 import UEBabyPramInsightParserThreadCPUEvent;
 import std;
@@ -14,13 +15,11 @@ export namespace UEBabyPram::InsightParser
 	{
 		virtual ~DefaultThreadTimeLineReceiver() = default;
 		virtual void OnCPUStackTree(ThreadCPUEvent& event) = 0;
-		virtual void OnMetaData(
+		virtual void AddMetaData(
 			ThreadID thread_id,
 			EventID event_id,
 			uint32 meta_data_id,
-			MetaDataFormat format,
-			uint8 const* meta_data,
-			std::size_t meta_data_len
+			MetaDataWrapper wrapper
 		) {}
 	};
 
@@ -32,7 +31,6 @@ export namespace UEBabyPram::InsightParser
 		virtual void Finish() override;
 		virtual void AddMetaData(uint32 spec_id, uint32 meta_data_id, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len) override;
 		ThreadID thread_id;
-		std::optional<std::size_t> frame_id;
 		std::size_t depth = 0;
 		// The largest depth which an event of the tree which is being built has carried, it is reset when the tree is
 		// completed and handed to the receiver as a ThreadCPUEvent.

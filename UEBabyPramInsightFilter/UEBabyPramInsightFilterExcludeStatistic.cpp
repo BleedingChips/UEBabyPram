@@ -9,6 +9,7 @@ import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightFilterEventFilter;
 import UEBabyPramInsightFilterEventQuery;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightParserDefaultThreadTimeLine;
 import Potato;
 import std;
 

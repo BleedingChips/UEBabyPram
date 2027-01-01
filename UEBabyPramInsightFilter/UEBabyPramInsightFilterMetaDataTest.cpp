@@ -4,6 +4,7 @@ module UEBabyPramInsightFilterMetaDataTest;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightParserDefaultThreadTimeLine;
 import UEBabyPramInsightParserMetaDataLayout;
 import Potato;
 import std;
@@ -375,16 +376,14 @@ namespace UEBabyPram::InsightFilter
 		}
 	}
 
-	void MetaDataTestParser::OnMetaData(
+	void MetaDataTestParser::AddMetaData(
 		ThreadID thread_id,
 		EventID event_id,
 		std::uint32_t meta_data_id,
-		MetaDataFormat format,
-		std::uint8_t const* meta_data,
-		std::size_t meta_data_len
+		MetaDataWrapper wrapper
 	)
 	{
-		OnMetaData(event_id, meta_data_id, MetaDataWrapper{ format, meta_data, meta_data_len }, thread_id);
+		OnMetaData(event_id, meta_data_id, wrapper, thread_id);
 	}
 
 	void MetaDataTestParser::OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id)

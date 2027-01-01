@@ -2,6 +2,8 @@ module;
 #include <cassert>
 module UEBabyPramInsightFilterGameThread;
 
+import UEBabyPramInsightParserDefaultThreadTimeLine;
+
 namespace UEBabyPram::InsightFilter
 {
 	using namespace InsightParser;

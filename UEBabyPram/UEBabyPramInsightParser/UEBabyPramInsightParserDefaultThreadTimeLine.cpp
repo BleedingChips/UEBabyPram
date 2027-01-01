@@ -3,6 +3,7 @@ module;
 
 module UEBabyPramInsightParserDefaultThreadTimeLine;
 
+import UEBabyPramInsightParser;
 import UEBabyPramInsightParserCommon;
 import UEBabyPramInsightParserThreadCPUEvent;
 import std;
@@ -75,13 +76,11 @@ namespace UEBabyPram::InsightParser
 
 	void DefaultThreadTimeLine::AddMetaData(uint32 spec_id, uint32 meta_data_id, MetaDataFormat format, uint8 const* meta_data, std::size_t meta_data_len)
 	{
-		receiver.OnMetaData(
+		receiver.AddMetaData(
 			thread_id,
 			EventID{ spec_id },
 			meta_data_id,
-			format,
-			meta_data,
-			meta_data_len
+			MetaDataWrapper{ format, meta_data, meta_data_len }
 		);
 	}
 

@@ -4,6 +4,7 @@ export module UEBabyPramInsightFilterMetaDataTest;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightParserDefaultThreadTimeLine;
 import UEBabyPramInsightParserMetaDataLayout;
 import Potato;
 import std;
@@ -54,13 +55,11 @@ export namespace UEBabyPram::InsightFilter
 		virtual void OnMetaDataSpecDiscoved(EventID event_id, MetaDataLayoutWrapper wrapper) override;
 		virtual void OnCPUScopeEventDiscovered(EventID event_id, std::u8string_view event_name) override;
 		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) override;
-		virtual void OnMetaData(
+		virtual void AddMetaData(
 			ThreadID thread_id,
 			EventID event_id,
 			std::uint32_t meta_data_id,
-			MetaDataFormat format,
-			std::uint8_t const* meta_data,
-			std::size_t meta_data_len
+			MetaDataWrapper wrapper
 		) override;
 		bool PrintToLog(Potato::Log::LogPrinter& printer) override;
 

@@ -4,6 +4,7 @@ export module UEBabyPramInsightFilterGameThread;
 
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightParserDefaultThreadTimeLine;
 import Potato;
 import std;
 

@@ -12,6 +12,7 @@ import UEBabyPramInsightFilterGameThread;
 import UEBabyPramInsightFilterEventFilter;
 import UEBabyPramInsightFilterEventSearch;
 import UEBabyPramInsightFilterEventStatistic;
+import UEBabyPramInsightFilterCompressedEventStatistic;
 import UEBabyPramInsightFilterExcludeStatistic;
 import UEBabyPramInsightFilterEventDetail;
 import UEBabyPramInsightFilterFlameGraph;
@@ -51,7 +52,7 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   The default mode reports the GameThread frames, the other modes report what an option asks for and
   only one of them runs at a time. Every report goes to the log unless -o or -a names a file.
 
-  Query, which the modes -es, -ex, -ed, -ef, -ms, -mv, -cs and -bm carry:
+  Query, which the modes -es, -ces, -ex, -ed, -ef, -ms, -mv, -cs and -bm carry:
     <query>   := <element> [ '&' <condition> ]*
     <condition> := Time '=' ( '[' <time> ',' <time> ']' | '(' <time> ',' <time> ')' )+
                  | 'P' ':' <chain>
@@ -95,6 +96,10 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
       many of them are printed per query. The standard deviation of the duration and the exclude
       time and both fixed-bucket histograms are always collected. The query may be given more than
       once, and every query keeps its own statistics.
+
+  -ces, --compressed_event_stat <query>
+      The same statistics as -es, but the parser builds the call stacks with CompressedThreadTimeLine.
+      The matching tasks consume the compressed data and restore each tree before matching it.
 
   -ex, --exclude_stat <query>
       Temporarily disabled.
@@ -233,12 +238,12 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
   -v, --version                Print the version of the tool.
 
   Restrictions, which the command line reports as an error instead of ignoring:
-    -csv prints the report itself, so it can only be given with -es, -ms, -mv or the default mode,
+    -csv prints the report itself, so it can only be given with -es, -ces, -ms, -mv or the default mode,
     and it can not be used with -o or -a.
     -fs prints the flame graph itself, so it can only be given with -ef, and it can not be used
     with -o or -a either.
     -mt and -mtt can not be used at the same time.
-    The modes are exclusive as well: only one of -r, -es, -ex, -ed, -ef, -ts, -cs, -ms, -mv, -mt,
+    The modes are exclusive as well: only one of -r, -es, -ces, -ex, -ed, -ef, -ts, -cs, -ms, -mv, -mt,
     -mtt, -bm, -al and -mdt may be given.
 )HELP">(*Log::GetSTDOutPrinter());
 		}
@@ -287,6 +292,8 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		BookMarksParser::Config book_marks_config;
 		bool search_event = false;
 		bool statistic_event = false;
+		bool compressed_statistic_event = false;
+		bool plain_statistic_event = false;
 		bool statistic_exclude = false;
 		// The CSV file is the format of two reports: the statistics of -es and the frames of the default mode. It names
 		// the file which the report is written into itself, so it is not mixed with -o, and every other mode reports a
@@ -461,10 +468,49 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 					// The queries are accumulated, every one of them keeps its own statistics.
 					statistic_config.queries.push_back(std::move(query));
 					statistic_event = true;
+					plain_statistic_event = true;
 					++i;
 				}
 				else {
 					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -es --event_stat, use -h for detailed help">();
+					return -1;
+				}
+			}
+			else if (argv_string == "-ces" || argv_string == "--compressed_event_stat")
+			{
+				if (i + 1 < argc)
+				{
+					std::u8string query_text;
+					Encode::STDInputEncoder<char8_t>::EncodeTo(argv[i + 1], std::back_insert_iterator{ query_text });
+					auto query_result = ParseEventQuery(query_text);
+					if (auto error = std::get_if<std::u8string>(&query_result); error != nullptr)
+					{
+						std::wstring message;
+						Encode::UnicodeEncoder<char8_t, wchar_t>::EncodeTo(*error, std::back_inserter(message));
+						Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-ces --compressed_event_stat <query> : <{}>, use -h for detailed help">(
+							message
+						);
+						return -1;
+					}
+
+					auto& query = std::get<EventQuery>(query_result);
+					if (!ReportRejectedQueryCondition(
+						query,
+						CompressedEventStatisticParser::AcceptedQueryCondition(),
+						L"-ces",
+						L"--compressed_event_stat"
+					))
+					{
+						return -1;
+					}
+
+					statistic_config.queries.push_back(std::move(query));
+					statistic_event = true;
+					compressed_statistic_event = true;
+					++i;
+				}
+				else {
+					Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"Unsupport command -ces --compressed_event_stat, use -h for detailed help">();
 					return -1;
 				}
 			}
@@ -1276,6 +1322,12 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 			return -1;
 		}
 
+		if (plain_statistic_event && compressed_statistic_event)
+		{
+			Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-es --event_stat and -ces --compressed_event_stat can not be used at the same time, use -h for detailed help">();
+			return -1;
+		}
+
 		if (detail_event && (search_event || statistic_event))
 		{
 			Log::Log<CommandLineLogCategory, Log::LogLevel::Error, L"-ed --event_detail can not be used with -r --regex or -es --event_stat, use -h for detailed help">();
@@ -1380,7 +1432,14 @@ Usage: UEBabyPramInsightFilter -f <trace> [mode] [options]
 		}
 		else if (statistic_event)
 		{
-			setting.parser = std::make_unique<EventStatisticParser>(std::move(statistic_config));
+			if (compressed_statistic_event)
+			{
+				setting.parser = std::make_unique<CompressedEventStatisticParser>(std::move(statistic_config));
+			}
+			else
+			{
+				setting.parser = std::make_unique<EventStatisticParser>(std::move(statistic_config));
+			}
 		}
 		else if (search_event)
 		{

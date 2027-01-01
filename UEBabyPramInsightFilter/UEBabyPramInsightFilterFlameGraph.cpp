@@ -9,6 +9,7 @@ import UEBabyPramInsightFilterFlameGraph;
 import UEBabyPramInsightFilterEventQuery;
 import UEBabyPramInsightFilterParser;
 import UEBabyPramInsightParser;
+import UEBabyPramInsightParserDefaultThreadTimeLine;
 import Potato;
 import std;
 

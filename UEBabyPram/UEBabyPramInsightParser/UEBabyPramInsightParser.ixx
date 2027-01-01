@@ -9,8 +9,8 @@ import Potato;
 
 
 export import UEBabyPramInsightParserCommon;
+export import UEBabyPramInsightParserCompressedThreadTimeLine;
 export import UEBabyPramInsightParserContextSwitchEventList;
-export import UEBabyPramInsightParserDefaultThreadTimeLine;
 export import UEBabyPramInsightParserEventSpecManager;
 export import UEBabyPramInsightParserThreadManager;
 export import UEBabyPramInsightParserThreadCPUEvent;
@@ -115,7 +115,7 @@ export namespace UEBabyPram::InsightParser
 		friend struct ParserInterface;
 	};
 
-	struct ParserInterface : private BaseParser
+	struct ParserInterface : private BaseParser, public CompressedThreadTimeLineReceiver
 	{
 		virtual bool IsParserRequired(ParserRequireFlag flag) const override { return false; }
 		virtual void ContextSwitchEvent(ThreadSystemID thread_id, std::size_t core_name, Potato::Misc::IndexSpan<DurationSec> duration) {}
@@ -150,6 +150,15 @@ export namespace UEBabyPram::InsightParser
 		virtual void OnBatchResolved(BatchID batch_id, DurationSec time, std::uint64_t total_size) {}
 		static std::wstring_view CoverStringView(wchar_t const* ScopeName, std::size_t ScopeNameLen);
 		virtual void OnMetaData(EventID event_id, std::uint32_t meta_data_id, MetaDataWrapper wrapper, ThreadID thread_id) {}
+		virtual std::pmr::memory_resource* GetCompressedThreadTimeLineLocalMemoryPool() override
+		{
+			return &thread_time_line_local_resource;
+		}
+		virtual std::pmr::memory_resource* GetCompressedThreadTimeLineOutputMemoryPool() override
+		{
+			return &thread_time_line_output_resource;
+		}
+		virtual void OnCompressedThreadEventBatch(CompressedThreadEventBatch batch) override {}
 		// Create the timeline of the thread. A parser which uses DefaultThreadTimeLine has to inherit
 		// DefaultThreadTimeLineReceiver and create the timeline with itself.
 		virtual std::unique_ptr<ThreadTimeLineInterface> CreateThreadTimeLine(ThreadID thread_id) = 0;
@@ -170,6 +179,12 @@ export namespace UEBabyPram::InsightParser
 		virtual void AllAnalyzeDone() override final;
 
 	private:
+
+		// The pools of the compressed timeline: the timeline is only filled by the parse thread, while
+		// the completed blocks may be consumed by several threads. The pools are declared before the
+		// timelines, so the timelines are destroyed before the pools which they return their memory to.
+		std::pmr::unsynchronized_pool_resource thread_time_line_local_resource{ DefaultPoolOptions };
+		std::pmr::synchronized_pool_resource thread_time_line_output_resource{ DefaultPoolOptions };
 
 		virtual void OnBookMarks(uint64 book_marks_id, double time, uint8 const* data, std::size_t data_length, uint32 call_stack_id) override final
 		{
